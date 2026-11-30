@@ -29,6 +29,12 @@ void {{ func_name }}(
   float activation_clamp,
   float activation_beta,
   float activation_linear_beta
+{% if fused %}
+  , ffi::TensorView l2_weights,
+  ffi::TensorView l2_weights_sf,
+  ffi::TensorView y,
+  ffi::TensorView timeline
+{% endif %}
 ) {
   CHECK_INPUT_AND_TYPE(l1_acts, dl_float8_e4m3fn);
   CHECK_INPUT_AND_TYPE(l1_acts_sf, dl_float32);
@@ -63,6 +69,10 @@ void {{ func_name }}(
   TVM_FFI_ICHECK_EQ(l1_weights_sf.size(2), {{ hidden // 128 }});
   TVM_FFI_ICHECK_GE(num_tokens, 0);
   TVM_FFI_ICHECK_LE(num_tokens, {{ num_max_tokens_per_rank }});
+{% if fixed_num_tokens %}
+  TVM_FFI_ICHECK_EQ(num_tokens, {{ fixed_num_tokens }});
+  TVM_FFI_ICHECK_LT(activation_clamp, 0.0);
+{% endif %}
 
   ffi::MUSADeviceGuard device_guard(l1_acts.device().device_id);
   auto sym_buffer = mate::mega_moe::make_sym_buffer<{{ num_ranks }}>(sym_buffer_ptrs, rank_idx);
@@ -88,6 +98,44 @@ void {{ func_name }}(
       l1_weights.data_ptr(),
       fp8_dtype).desc;
 
+  ::mega_moe::prefill::PrefillFusedArgs fused_args{};
+  MUtensorDescriptor down_acts_desc{};
+  MUtensorDescriptor down_weights_desc{};
+{% if fused %}
+  CHECK_INPUT_AND_TYPE(l2_weights, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(l2_weights_sf, dl_float32);
+  CHECK_INPUT_AND_TYPE(y, dl_bfloat16);
+  CHECK_INPUT_AND_TYPE(timeline, dl_int32);
+  CHECK_DEVICE(l2_weights, l1_acts);
+  CHECK_DEVICE(l2_weights_sf, l1_acts);
+  CHECK_DEVICE(y, l1_acts);
+  CHECK_DEVICE(timeline, l1_acts);
+  CHECK_DIM(1, timeline);
+{% if fixed_num_tokens %}
+  TVM_FFI_ICHECK_EQ(timeline.size(0), 0);
+{% else %}
+  TVM_FFI_ICHECK(timeline.size(0) == 0 || timeline.size(0) == 3);
+{% endif %}
+  down_acts_desc = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ intermediate_hidden }}),
+          static_cast<muuint64_t>(l2_acts.size(0)), 1),
+      mute::make_tuple(static_cast<muuint64_t>(l2_acts.stride(0)),
+                       static_cast<muuint64_t>(l2_acts.size(0) * l2_acts.stride(0))),
+      l2_acts.data_ptr(), fp8_dtype).desc;
+  down_weights_desc = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ intermediate_hidden }}),
+          static_cast<muuint64_t>(l2_weights.size(1)),
+          static_cast<muuint64_t>(l2_weights.size(0))),
+      mute::make_tuple(static_cast<muuint64_t>(l2_weights.stride(1)),
+                       static_cast<muuint64_t>(l2_weights.stride(0))),
+      l2_weights.data_ptr(), fp8_dtype).desc;
+  fused_args = {static_cast<const float*>(l2_weights_sf.data_ptr()),
+                static_cast<mutlass::bfloat16_t*>(y.data_ptr()),
+                timeline.size(0) == 0 ? nullptr : static_cast<uint32_t*>(timeline.data_ptr())};
+{% endif %}
+
   auto kernel = ::mega_moe::prefill::mp31_prefill_stage1_impl<
       {{ num_max_tokens_per_rank }}, {{ hidden }}, {{ intermediate_hidden }},
       {{ num_experts }}, {{ num_topk }}, 1,
@@ -95,7 +143,9 @@ void {{ func_name }}(
       {{ num_mps }}, {{ num_ranks }}, {{ "true" if use_situ else "false" }},
       {{ "true" if use_situ_linear else "false" }},
       {{ "true" if dispatch_only else "false" }}, {{ "true" if compute_only else "false" }},
-      {{ num_owner_ctas }}>;
+      {{ num_owner_ctas }}, {{ "true" if fused else "false" }}, {{ compute_m }},
+      {{ "true" if prefetch_next_tile else "false" }}, {{ "true" if preweight_routing else "false" }},
+      {{ fixed_num_tokens }}>;
   MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
       kernel, musaFuncAttributeMaxDynamicSharedMemorySize, {{ smem_size }}));
   musaStream_t stream = get_stream(l1_acts.device());
@@ -111,6 +161,9 @@ void {{ func_name }}(
       tensor_map_l1_weights,
       activation_clamp,
       activation_beta,
-      activation_linear_beta);
+      activation_linear_beta,
+      fused_args,
+      down_acts_desc,
+      down_weights_desc);
   MATE_CHECK_MUSA_KERNEL_LAUNCH();
 }
