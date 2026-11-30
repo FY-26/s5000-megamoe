@@ -110,6 +110,7 @@ the ``mate.deep_gemm`` aliases are the usual integration surface.
 - ``mate.deep_gemm.get_token_alignment_for_mega_moe``
 - ``mate.deep_gemm.transform_weights_for_mega_moe``
 - ``mate.deep_gemm.fp8_fp8_mega_moe``
+- ``mate.deep_gemm.fp8_fp8_mega_moe_single_kernel``
 
 Hyperconnection
 ---------------
