@@ -39,7 +39,13 @@ def _build_spec(
         sources=[source_file],
         generated_sources={source_file: source},
         extra_cflags=list(MEGA_MOE_EXTRA_CFLAGS),
-        extra_cuda_cflags=list(MEGA_MOE_EXTRA_MUSA_CFLAGS),
+        extra_cuda_cflags=[
+            "-mtgpu-load-cluster-mutation=0"
+            if render_config.get("fused") and flag == "-mtgpu-load-cluster-mutation=1"
+            else flag
+            for flag in MEGA_MOE_EXTRA_MUSA_CFLAGS
+        ]
+        + (["-DMATE_MEGA_MOE_FUSED_BUILD"] if render_config.get("fused") else []),
         extra_include_paths=_extra_include_paths(),
     )
 
@@ -225,30 +231,81 @@ def _stage1_kernel_name(
     )
 
 
+def _fused_prefill_kernel_name(
+    config: PrefillMegaMoEKernelConfig,
+    compute_m: int,
+    prefetch_next_tile: bool = False,
+    preweight_routing: bool = False,
+    fixed_num_tokens: int = 0,
+) -> str:
+    variant = f"bm{compute_m}" if compute_m < PREFILL_BLOCK_M else "u64"
+    if prefetch_next_tile:
+        variant += "_prefetch_reuse"
+    if preweight_routing:
+        variant += "_preweighted"
+    if fixed_num_tokens:
+        variant += f"_fixed_m{fixed_num_tokens}"
+    return _kernel_name(f"mp{config.cc}_single_kernel_swiglu_gateup_{variant}", config)
+
+
 def gen_prefill_stage1_spec(
     config: Mapping[str, Any] | PrefillMegaMoEKernelConfig,
     *,
     activation: str = "swiglu",
     profile_mode: str = "full",
     use_situ_linear: bool = False,
+    fused: bool = False,
+    compute_m: int = PREFILL_BLOCK_M,
+    prefetch_next_tile: bool = False,
+    preweight_routing: bool = False,
+    fixed_num_tokens: int = 0,
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
     _validate_stage1_profile_mode(profile_mode, kernel_config.num_l1_ring_tokens)
     owner_ctas = _num_owner_ctas(kernel_config)
-    kernel_name = _stage1_kernel_name(
-        kernel_config,
-        activation,
-        profile_mode,
-        use_situ_linear,
-    )
+    if compute_m not in (32, 64, PREFILL_BLOCK_M):
+        raise ValueError("compute_m must be 32, 64, or 256")
+    if not fused and compute_m != PREFILL_BLOCK_M:
+        raise ValueError("compute_m below 256 requires the single-kernel prefill path")
+    if prefetch_next_tile and (
+        not fused
+        or compute_m == PREFILL_BLOCK_M
+        or min(kernel_config.hidden, kernel_config.intermediate_hidden)
+        <= PREFILL_STAGE1_NUM_STAGES * PREFILL_BLOCK_K
+    ):
+        raise ValueError(
+            "cross-tile prefetch requires single-kernel M32 or M64 and at least three K blocks"
+        )
+    if preweight_routing and not fused:
+        raise ValueError("route preweighting requires single-kernel prefill")
+    if fixed_num_tokens and (
+        not fused
+        or activation != "swiglu"
+        or not 0 < fixed_num_tokens <= kernel_config.num_max_tokens_per_rank
+    ):
+        raise ValueError(
+            "fixed token count requires single-kernel SwiGLU and must fit the symmetric buffer"
+        )
+    if fused:
+        kernel_name = _fused_prefill_kernel_name(
+            kernel_config,
+            compute_m,
+            prefetch_next_tile,
+            preweight_routing,
+            fixed_num_tokens,
+        )
+    else:
+        kernel_name = _stage1_kernel_name(
+            kernel_config, activation, profile_mode, use_situ_linear
+        )
     pool_tokens = _num_max_pool_tokens(kernel_config)
     l1_ring_tokens = _num_l1_ring_tokens(kernel_config)
     compute_smem_size = _align(
         PREFILL_STAGE1_NUM_STAGES
-        * (PREFILL_BLOCK_M * PREFILL_BLOCK_K + PREFILL_BLOCK_N * PREFILL_BLOCK_K)
-        + (PREFILL_BLOCK_N // 128) * PREFILL_BLOCK_M * 4,
+        * (compute_m * PREFILL_BLOCK_K + PREFILL_BLOCK_N * PREFILL_BLOCK_K)
+        + (PREFILL_BLOCK_N // 128) * compute_m * 4,
         4096,
     )
     dispatch_scratch_size = (
@@ -265,8 +322,15 @@ def gen_prefill_stage1_spec(
         "num_l1_ring_tokens": l1_ring_tokens,
         "num_l1_ring_blocks": l1_ring_tokens // PREFILL_BLOCK_M,
         "num_l1_ring_padded_sf_tokens": l1_ring_tokens,
-        "num_threads": PREFILL_STAGE1_NUM_THREADS,
+        "num_threads": 384
+        if compute_m < PREFILL_BLOCK_M
+        else PREFILL_STAGE1_NUM_THREADS,
+        "compute_m": compute_m,
+        "prefetch_next_tile": prefetch_next_tile,
+        "preweight_routing": preweight_routing,
+        "fixed_num_tokens": fixed_num_tokens,
         "smem_size": compute_smem_size + dispatch_scratch_size,
+        "fused": fused,
         "use_situ": activation == "situ",
         "use_situ_linear": use_situ_linear,
         "dispatch_only": profile_mode == "dispatch_only",
@@ -375,6 +439,26 @@ def get_prefill_stage1_module(
             use_situ_linear,
         ),
     )
+
+
+@functools.cache
+def get_fused_prefill_module(
+    config: PrefillMegaMoEKernelConfig,
+    compute_m: int = PREFILL_BLOCK_M,
+    prefetch_next_tile: bool = False,
+    preweight_routing: bool = False,
+    fixed_num_tokens: int = 0,
+):
+    return _fused_prefill_kernel_name(
+        config, compute_m, prefetch_next_tile, preweight_routing, fixed_num_tokens
+    ), gen_prefill_stage1_spec(
+        config,
+        fused=True,
+        compute_m=compute_m,
+        prefetch_next_tile=prefetch_next_tile,
+        preweight_routing=preweight_routing,
+        fixed_num_tokens=fixed_num_tokens,
+    ).build_and_load()
 
 
 def get_prefill_stage2_module(
