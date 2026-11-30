@@ -1,224 +1,59 @@
-# MUSA AI Tensor Engine
+# S5000 MegaMoE
 
-[![Documentation](https://img.shields.io/badge/docs-latest-blue.svg)](https://mate-docs.mthreads.com/latest/)
+基于 [MooreThreads MATE v0.2.8.post2](https://github.com/MooreThreads/mate/tree/v0.2.8.post2) 的 S5000（MP31）FP8 MoE 实验实现。单次 kernel launch 包含 MTLink P2P dispatch、GateUp、SwiGLU、FP8 重量化、Down、远端写回和 Top‑K combine。
 
-MATE (**M**USA **A**I **T**ensor **E**ngine) is a centralized library for Generative AI workloads on MUSA. It provides high-performance Attention and GEMM operators, and compatibility wrappers for CUDA-oriented Python APIs.
+## 构建
 
-## Highlights
-
-- High-performance attention and GEMM operators for MUSA
-- Mixed-dtype W4A8 MoE GEMM APIs for ragged and masked MoE paths.
-- Compatibility wrappers for `flash_attn_3`, `flash_mla`, `flash_kda`,
-  `deep-gemm`, `sageattention`, `fmha_sm100`, and `flashinfer-python`
-- CLI tools for environment checks, configuration inspection, and replay
-
-## Requirements
-
-| Component | Requirement |
-| --- | --- |
-| GPU | `S5000` |
-| Driver | `3.3.5` or later |
-| Python | `3.10` recommended |
-| Build and compilation | MUSA SDK `5.2.0` or later recommended for best performance |
-| TorchMUSA | `2.7` or later |
-
-The current external delivery source mainly covers `x86_64` and Python `3.10`
-/ `3.12` wheels.
-
-## Recommended Workflow
-
-For Moore Threads platforms, the normal integration flow is wrapper-first:
-
-1. Start with an existing MUSA-enabled `torch` / `torch_musa` stack
-2. If a supported wrapper matches your framework surface, install that wrapper from the MUSA wheel source
-3. The wrapper install pulls in the matching `mate` package automatically
-4. Install `mate` directly only when no wrapper matches your workload or you need direct MATE APIs
-5. Keep the upstream import path and high-level API shape as stable as possible
-6. Use `mate check`, `mate show-config`, `mate env`, logging, and replay if something fails
-
-## Quick Start
-
-### Install from the MUSA Wheel Source
-
-For delivered builds, use the external delivery source after the MUSA-enabled
-`torch` / `torch_musa` stack is already installed.
+在装有 MUSA 5.2、支持 MUSA 的 PyTorch 和 MCCL 的 S5000 Linux 环境中运行。
 
 ```bash
-python -m pip install flash_attn_3 \
-  --index-url https://dl.mthreads.com/repo/api/pypi/pypi/simple
+git clone --recurse-submodules https://github.com/FY-26/s5000-megamoe.git
+cd s5000-megamoe
+export MUSA_HOME=/usr/local/musa-5.2
+export PATH="$MUSA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$MUSA_HOME/lib:$MUSA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+python -m pip install --no-build-isolation -e .
 ```
 
-This installs the matching `mate` dependency automatically. Install
-`flash_mla`, `deep-gemm`, `flash_kda`, `sageattention`, `fmha_sm100`, or
-`flashinfer-python` the same way when that package surface matches your
-framework.
+完整的依赖和构建选项见 [MATE 上游说明](README.upstream.md)。此仓库保留 MATE 的 Apache-2.0 许可证。
 
-MUSA compatibility wrapper releases use the PEP 440 local version suffix
-`+musa`, for example `0.2.6+musa`. Check the installed distribution with
-`python -m pip show flash_attn_3`; a version ending in `+musa` identifies the
-MATE-backed MUSA wrapper rather than the native implementation. The matching
-`mate` dependency keeps its normal version without this wrapper-only suffix.
+## 调用
 
-Install `mate` directly only when you need direct MATE APIs without a wrapper:
+```python
+from mate import deep_gemm
+
+# l1_weights 和 l2_weights 是 transform_weights_for_mega_moe 的结果。
+# sym_buffer 内已填好 FP8 输入、scale、Top-K 索引和路由权重。
+down_weight, down_scale = l2_weights
+down_scale_64col = down_scale.repeat_interleave(2, dim=1).contiguous()
+
+deep_gemm.fp8_fp8_mega_moe_single_kernel(
+    y,
+    l1_weights,
+    (down_weight, down_scale_64col),
+    sym_buffer,
+    compute_m=32,
+    preweight_routing=True,
+    prefetch_next_tile=False,
+)
+```
+
+`compute_m` 支持 32、64、256。EP8 每卡 128 token、每专家 32 行时，以上配置在本次测试中最快。启用 `preweight_routing` 会将路由权重折进 SwiGLU 后给 Down 使用的 FP8 scale，改变 BF16 舍入的位置。接口和缓冲区说明见 [MegaMoE API](docs/source/api/mega_moe.rst)。
+
+## S5000 EP8 测试
+
+GLM-5.3 路由专家形状，H=6144、I=2048、256 专家、Top‑8。每卡 128 token、命中 32 个本地专家、每专家 32 行。计时从 FP8 输入和路由就绪开始，覆盖 dispatch 到 combine 的 GPU 流程。每个样本取八卡最长 GPU 时间，三轮平衡顺序对照，每种路径 336 个样本。
+
+| 路径 | P50 | P95 |
+|---|---:|---:|
+| 单 kernel，M64，开启跨 tile 预取 | 1.445 ms | 1.520 ms |
+| 单 kernel，M32，开启跨 tile 预取 | 1.403 ms | 1.471 ms |
+| 单 kernel，M32，关闭跨 tile 预取 | **1.392 ms** | **1.460 ms** |
+| MATE 两阶段 decode | 1.180 ms | 1.245 ms |
+
+三条单 kernel 路径均在 SwiGLU 后加权。与 M64 相比，最快的 M32 单 kernel 降低了约 53 µs（3.7%）的 P50。均匀路由、带掩码和有符号权重、专家负载倾斜、热点专家四组测试中，相对相同加权方式的 M64 单 kernel 的相对 L2 误差为 0。
 
 ```bash
-python -m pip install mate \
-  --index-url https://dl.mthreads.com/repo/api/pypi/pypi/simple
+MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  python benchmarks/bench_s5000_megamoe.py --samples 56 --rounds 3
 ```
-
-Install the optional pre-generated kernel package to avoid lazy artifact
-downloads and prepare for offline use:
-
-```bash
-mate install-mubin-wheel
-```
-
-The command installs the `mate-mubin` wheel matching the installed MATE
-version. If that wheel is unavailable, `mate download-mubin` provides the
-existing artifact-cache alternative.
-
-Use exactly one package index per install step. Do not mix the MUSA wheel
-source with a public PyPI mirror in the same `pip install` invocation.
-
-### Build from Source
-
-```bash
-git clone https://github.com/MooreThreads/mate.git --recursive
-cd mate
-python -m pip install --no-build-isolation --no-deps -e . -v
-```
-
-A complete Docker Compose and VS Code Dev Container workflow is documented in
-[`docker/README.md`](docker/README.md).
-
-For a local wheel instead of an editable install:
-
-```bash
-python -m build --wheel --no-isolation
-python -m pip install --no-deps dist/mate-*.whl
-```
-
-### Build the Optional MUBIN Package
-
-Build and install the version-matched package containing the pre-generated
-kernel maps and `.o` artifacts:
-
-```bash
-cd mate-mubin
-python -m build --no-isolation --wheel
-python -m pip install --no-deps dist/mate_mubin-*.whl
-```
-
-The build backend downloads and verifies the complete pinned artifact payload.
-To build from an existing cache instead, point `MATE_MUBIN_SOURCE_DIR` at the
-cache root before running the build:
-
-```bash
-export MATE_MUBIN_SOURCE_DIR=/absolute/path/to/mate-mubin-cache
-```
-
-See [`docs/source/install.rst`](docs/source/install.rst) for the full
-wheel-source workflow, wrapper package commands, `PIP_INDEX_URL`, `pip config`,
-`pip index versions`, direct wheel URLs, and local AOT build options.
-
-### Choose a Wrapper
-
-Install the wrapper that matches your framework's expected Python package
-surface. Each delivered wrapper install pulls in the matching `mate`
-dependency automatically.
-
-| Wrapper directory | Package | Import path | Typical use |
-| --- | --- | --- | --- |
-| `wrappers/flash-attention` | `flash_attn_3` | `flash_attn_interface` | FlashAttention-3 style integration |
-| `wrappers/FlashMLA` | `flash_mla` | `flash_mla` | FlashMLA style integration |
-| `wrappers/MSA` | `fmha_sm100` | `fmha_sm100` | MSA fmha_sm100 style integration |
-| `wrappers/FlashKDA` | `flash_kda` | `flash_kda` | FlashKDA style integration |
-| `wrappers/FlashInfer` | `flashinfer-python` | `flashinfer` | FlashInfer style integration |
-| `wrappers/DeepGEMM` | `deep-gemm` | `deep_gemm` | DeepGEMM style integration |
-| `wrappers/SageAttention` | `sageattention` | `sageattention` | SageAttention style integration |
-
-For wrapper install commands, use the same external index or follow the local
-build workflow in [`docs/source/install.rst`](docs/source/install.rst).
-
-### Verify and Diagnose
-
-Start with these commands after installation:
-
-```bash
-mate check
-mate show-config
-mate env
-```
-
-### Notes
-
-- If the checkout was cloned without `--recursive`, run `git submodule update --init --recursive`.
-- Do not let pip resolve and replace the MUSA PyTorch dependencies unless that
-  is intentional.
-- See [docs/mate_cli.md](docs/mate_cli.md) for CLI extras and local wheel
-  installation details.
-- See [docs/environment_variables.md](docs/environment_variables.md) for build
-  and runtime environment variables.
-
-## MATE CLI
-
-MATE provides a command-line interface for configuration, debugging, diagnostics, and replay.
-
-| Command | Purpose |
-| --- | --- |
-| `mate check` | Validate the runtime environment |
-| `mate show-config` | Display installation and runtime configuration |
-| `mate env` | Show relevant environment variables |
-| `mate install-mubin-wheel` | Install the matching pre-generated kernel artifact wheel |
-| `mate download-mubin` | Download the complete MUBIN payload into the artifact cache |
-| `mate list-mubins` | Show the active MUBIN source and status by module |
-| `mate clear-mubin` | Remove the configured downloaded MUBIN cache |
-| `mate guard-run -- COMMAND` | Run a workload with the guarded MUSA allocator installed at startup |
-| `mate replay --dir PATH` | Replay API calls from Level 10 dumps |
-| `mate list-dumps PATH` | List recorded dump directories |
-
-Example:
-
-```bash
-mate check
-mate show-config
-mate env
-mate install-mubin-wheel
-mate list-mubins
-mate guard-run -- python your_script.py
-mate replay --dir mate_dumps/
-mate list-dumps mate_dumps/
-```
-
-See [docs/mate_cli.md](docs/mate_cli.md) for full CLI documentation.
-See [docs/environment_variables.md](docs/environment_variables.md) for the
-complete environment variable reference.
-
-## Memory Debug / Guard Allocator
-
-MATE includes a guarded MUSA allocator that can replace the default `torch_musa` allocator during debugging to help localize out-of-bounds reads and writes across MUSA workloads. Start with `mate guard-run --mode tail -- python your_script.py`, or enable it in tests with `pytest --guard-alloc`. The detailed workflow, pytest defaults, and limitations are documented in [docs/guard_allocator.md](docs/guard_allocator.md).
-
-## Repository Layout
-
-| Path | Purpose |
-| --- | --- |
-| `mate/` | Core Python package and public APIs |
-| `mate-mubin/` | Optional wheel containing pre-generated MUBIN artifacts |
-| `wrappers/` | Compatibility wrapper packages for existing Python ecosystems |
-| `docs/` | Markdown docs and Sphinx sources |
-| `tests/` | Correctness and integration tests |
-| `benchmarks/` | Performance and benchmarking scripts |
-
-## Quick Links
-
-- Official documentation: [https://mate-docs.mthreads.com/latest/](https://mate-docs.mthreads.com/latest/)
-- Wrapper quickstarts: [docs/source/wrapper_tutorials.rst](docs/source/wrapper_tutorials.rst)
-- CLI documentation: [docs/mate_cli.md](docs/mate_cli.md)
-- Guard allocator debugging: [docs/guard_allocator.md](docs/guard_allocator.md)
-- Environment variables: [docs/environment_variables.md](docs/environment_variables.md)
-- Development container: [docker/README.md](docker/README.md)
-- FlashAttention-3 compatibility summary: [docs/source/wrappers/flash_attention_forward_compatibility.md](docs/source/wrappers/flash_attention_forward_compatibility.md)
-
-## Acknowledgement
-
-MATE is inspired by [FlashInfer](https://github.com/flashinfer-ai/flashinfer), [FlashAttention](https://github.com/Dao-AILab/flash-attention), [cutlass](https://github.com/NVIDIA/cutlass), [FlashMLA](https://github.com/deepseek-ai/FlashMLA), and [DeepGemm](https://github.com/deepseek-ai/DeepGEMM).
