@@ -1,5 +1,6 @@
 #pragma once
 
+#include <musa_fp8.h>
 #include <mutlass/mutlass.h>
 #include <mutlass/numeric_types.h>
 
@@ -13,6 +14,7 @@
 #include <mute/tensor.hpp>
 #include <mutlass/arch/barrier.hpp>
 #include <mutlass/gemm/collective/collective_builder.hpp>
+#include <type_traits>
 
 #include "mate/attention/fmha/pipeline_ws.hpp"
 #include "mate/common/mma_mp31_sqmma.hpp"
@@ -21,10 +23,36 @@
 #include "mate/mega_moe/mega_moe_sym_buffer.hpp"
 #include "mate/mega_moe/mega_moe_unified_layout.hpp"
 #include "mate/mega_moe/mp31_activation.hpp"
+#include "mate/mega_moe/prefill/mp31_prefill_stage2.hpp"
+#include "mate/mega_moe/prefill/mp31_prefill_stage3.hpp"
 #include "mate/mega_moe/stage1_scheduler.hpp"
 #include "mate/mega_moe/utils.hpp"
 
 namespace mega_moe::prefill {
+
+struct PrefillFusedArgs {
+  const float*         l2_weights_sf;
+  mutlass::bfloat16_t* output;
+  uint32_t*            timeline;
+};
+
+// Transpose eight lanes x eight FP8 bytes. Each lane then owns eight
+// adjacent columns in the destination row.
+__device__ __forceinline__ uint32_t transpose_fp8x4_octet(uint32_t packed, uint32_t lane) {
+  uint32_t other = __shfl_xor_sync(__activemask(), packed, 1, 8);
+  packed         = (lane & 1u) ? (packed & 0xff00ff00u) | ((other & 0xff00ff00u) >> 8)
+                               : (packed & 0x00ff00ffu) | ((other & 0x00ff00ffu) << 8);
+  other          = __shfl_xor_sync(__activemask(), packed, 2, 8);
+  return (lane & 2u) ? (packed & 0xffff0000u) | (other >> 16) : (packed & 0x0000ffffu) | (other << 16);
+}
+
+__device__ __forceinline__ uint2 pack_contiguous_fp8_octet(uint32_t lo, uint32_t hi, uint32_t lane) {
+  lo                   = transpose_fp8x4_octet(lo, lane);
+  hi                   = transpose_fp8x4_octet(hi, lane);
+  const bool     upper = (lane & 4u) != 0;
+  const uint32_t other = __shfl_xor_sync(__activemask(), upper ? lo : hi, 4, 8);
+  return upper ? make_uint2(other, hi) : make_uint2(lo, other);
+}
 
 union MUTE_ALIGNAS(64) PrefillStage1B512 {
   int4 b128[4];
@@ -88,18 +116,23 @@ template <uint32_t kNumMaxTokensPerRank,
           uint32_t kNumRanks,
           bool     kUseSitu,
           bool     kUseSituLinear,
-          bool     kDispatchOnly      = false,
-          bool     kComputeOnly       = false,
-          uint32_t kNumOwnerCtas      = 4,
-          uint32_t kNumStages         = 2,
-          uint32_t kNumMmaWarpSquads  = 4,
-          uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
-          uint32_t kL1ShapeN          = kIntermediateHidden * 2,
-          uint32_t kL1ShapeK          = kHidden,
-          uint32_t kNumLoadWarpSquads = 1,
-          uint32_t kNumThreads        = (kNumLoadWarpSquads + kNumMmaWarpSquads) * mutlass::NumThreadsPerWarpSquad>
+          bool     kDispatchOnly       = false,
+          bool     kComputeOnly        = false,
+          uint32_t kNumOwnerCtas       = 4,
+          bool     kFuseDownAndCombine = false,
+          uint32_t kComputeM           = kBlockM,
+          bool     kPrefetchNextTile   = false,
+          bool     kPreweightRouting   = false,
+          uint32_t kFixedNumTokens     = 0,
+          uint32_t kNumStages          = 2,
+          uint32_t kNumMmaWarpSquads   = kComputeM < kBlockM ? 2 : 4,
+          uint32_t kNumExpertsPerRank  = kNumExperts / kNumRanks,
+          uint32_t kL1ShapeN           = kIntermediateHidden * 2,
+          uint32_t kL1ShapeK           = kHidden,
+          uint32_t kNumLoadWarpSquads  = 1,
+          uint32_t kNumThreads         = (kNumLoadWarpSquads + kNumMmaWarpSquads) * mutlass::NumThreadsPerWarpSquad>
 __global__ __launch_bounds__(kNumThreads,
-                             1) void mp31_prefill_stage1_impl(const uint32_t                     num_tokens,
+                             1) void mp31_prefill_stage1_impl(const uint32_t                     runtime_num_tokens,
                                                               const layout::SymBuffer<kNumRanks> sym_buffer,
                                                               const float* __restrict__ l1_weights_sf,
                                                               mutlass::float_e4m3_t*   l1_acts,
@@ -110,12 +143,22 @@ __global__ __launch_bounds__(kNumThreads,
                                                               const MUtensorDescriptor tensor_map_l1_weights,
                                                               const float              activation_clamp,
                                                               const float              activation_beta,
-                                                              const float              activation_linear_beta) {
+                                                              const float              activation_linear_beta,
+                                                              const PrefillFusedArgs   fused,
+                                                              const MUtensorDescriptor tensor_map_l2_acts,
+                                                              const MUtensorDescriptor tensor_map_l2_weights) {
   using namespace mute;
 
   static_assert(kBlockM == 256 && kBlockK == 128);
+  static_assert(!kFuseDownAndCombine || (!kDispatchOnly && !kComputeOnly));
+  static_assert(!kPreweightRouting || (kFuseDownAndCombine && kNumMaxTokensPerRank <= 65536));
+  static_assert(kFixedNumTokens <= kNumMaxTokensPerRank);
+  static_assert(kFixedNumTokens == 0 || (kFuseDownAndCombine && !kUseSitu));
+  const uint32_t num_tokens = kFixedNumTokens == 0 ? runtime_num_tokens : kFixedNumTokens;
   static_assert(kNumStages == 2, "Prefill Stage 1 uses a 2-stage A/B pipeline");
-  static_assert(kNumMmaWarpSquads == 4, "M256 uses four MMA warp squads");
+  static_assert(kComputeM == kBlockM || (kFuseDownAndCombine && (kComputeM == 32 || kComputeM == 64)));
+  static_assert(kNumMmaWarpSquads == (kComputeM < kBlockM ? 2 : 4));
+  static_assert(!kPrefetchNextTile || (kFuseDownAndCombine && kComputeM < kBlockM));
   static_assert(kL1ShapeN % 256 == 0 && kL1ShapeK % kBlockK == 0);
   static_assert(kIntermediateHidden <= kMaxIntermediateHidden);
   static_assert(kNumOwnerCtas >= 1, "Owner CTA group must be positive");
@@ -127,6 +170,8 @@ __global__ __launch_bounds__(kNumThreads,
   constexpr uint32_t kOutputColsPerTile         = kBlockN / 2;
   constexpr uint32_t kSwigluColumnGroupsPerTile = kBlockN / kSwigluPairCols;
   constexpr uint32_t kNumKBlocks                = kL1ShapeK / kBlockK;
+  constexpr uint32_t kNumDownKBlocks            = kIntermediateHidden / kBlockK;
+  static_assert(!kPrefetchNextTile || (kNumKBlocks > kNumStages && kNumDownKBlocks > kNumStages));
   // Routed L1 activation data lives in a power-of-two ring; all routing and
   // arrival metadata stays indexed by the logical pool block.
   constexpr uint32_t kNumL1BlockNs         = kL1ShapeN / kBlockN;
@@ -156,14 +201,13 @@ __global__ __launch_bounds__(kNumThreads,
   }
   constexpr int kScaleGranularityM = 1;
   constexpr int kScaleGranularityN = kSwigluGran;
-  constexpr int kScaleMsPerTile    = kBlockM / kScaleGranularityM;
-  constexpr int kScaleNsPerTile    = kBlockN / kScaleGranularityN;
+  constexpr int kScaleMsPerTile    = kComputeM / kScaleGranularityM;
 
   using ElementA           = mutlass::float_e4m3_t;
   using ElementB           = mutlass::float_e4m3_t;
   using ElementD           = mutlass::bfloat16_t;
   using ElementAccumulator = float;
-  using TileShape          = Shape<Int<kBlockM>, Int<kBlockN>, Int<kBlockK>>;
+  using TileShape          = Shape<Int<kComputeM>, Int<kBlockN>, Int<kBlockK>>;
   // The pool batch stride exceeds int32 for the 8K/H7168 prefill shape.
   using StrideA = decltype(make_stride(Int<kL1ShapeK>{}, _1{}, uint64_t{}));
   using StrideB = decltype(make_stride(Int<kL1ShapeK>{}, _1{}, Int<kL1ShapeN * kL1ShapeK>{}));
@@ -184,8 +228,9 @@ __global__ __launch_bounds__(kNumThreads,
                                                                                     Int<kNumStages>,
                                                                                     mutlass::gemm::KernelTme>::CollectiveOp;
   using TiledMma            = typename CollectiveMma::TiledMma;
-  using SmemLayoutA         = typename CollectiveMma::SmemLayoutA;
-  using SmemLayoutB         = typename CollectiveMma::SmemLayoutB;
+  static_assert(size(TiledMma{}) == kNumMmaWarpSquads * mutlass::NumThreadsPerWarpSquad);
+  using SmemLayoutA = typename CollectiveMma::SmemLayoutA;
+  using SmemLayoutB = typename CollectiveMma::SmemLayoutB;
 
   constexpr int kNumThreadsPerWarp          = mutlass::NumThreadsPerWarp;
   constexpr int kNumThreadsPerWarpSquad     = mutlass::NumThreadsPerWarpSquad;
@@ -226,8 +271,13 @@ __global__ __launch_bounds__(kNumThreads,
     mute::array_aligned<ElementB, cosize_v<SmemLayoutB>, 256> smem_b;
     // One amax per row and per 64-column SwiGLU group.  The two groups are
     // merged into the per-128 output scale below.
-    mute::array_aligned<float, kSwigluColumnGroupsPerTile * kBlockM, 256> smem_output_amax;
+    mute::array_aligned<float, kSwigluColumnGroupsPerTile * kComputeM, 256> smem_output_amax;
   };
+
+  constexpr uint32_t kBStageBytes = kBlockN * kBlockK * sizeof(ElementB);
+  static_assert(!kPrefetchNextTile || (SmemLayoutB{}(0, 0, 0) == 0 && SmemLayoutB{}(0, 0, 1) == kBStageBytes &&
+                                       sizeof(SharedStorage::smem_b) == kNumStages * kBStageBytes),
+                "Borrowed epilogue scratch requires contiguous, disjoint B stages");
 
   extern __shared__ __align__(256) uint8_t smem_buffer[];
   __shared__ uint32_t                      consumer_sync_count;
@@ -237,7 +287,7 @@ __global__ __launch_bounds__(kNumThreads,
   auto*                                    barrier_storage = reinterpret_cast<BarrierStorage*>(0);
   mutlass::arch::allocate_async_barriers(sizeof(BarrierStorage) + ConsumerBarrier::ReservedAsyncBarrierCount);
 
-  const auto buffer_layout = unified::BufferLayout(sym_buffer.get_base_ptr(),
+  const auto buffer_layout        = unified::BufferLayout(sym_buffer.get_base_ptr(),
                                                    kNumRanks,
                                                    kNumExperts,
                                                    kNumMaxTokensPerRank,
@@ -246,7 +296,8 @@ __global__ __launch_bounds__(kNumThreads,
                                                    kIntermediateHidden,
                                                    kNumMaxPoolTokens,
                                                    kL1RingTokens);
-  const auto workspace     = buffer_layout.get_prefill_workspace();
+  const auto workspace            = buffer_layout.get_prefill_workspace();
+  const auto combine_token_buffer = buffer_layout.get_prefill_combine_token_buffer();
 
   constexpr uint32_t kPipelineTransactionBytes = kTmeTransactionBytesA + kTmeTransactionBytesB;
   constexpr uint32_t kPipelineNumConsumers     = kNumMmaWarps;
@@ -373,10 +424,18 @@ __global__ __launch_bounds__(kNumThreads,
       dispatch_setup_sync();
 
       const auto for_each_source_token = [&](const auto& process) {
-        for (uint32_t token_idx = (mp_idx * kNumDispatchSetupWarps + dispatch_warp_idx); token_idx < num_tokens;
-             token_idx += kNumMPs * kNumDispatchSetupWarps) {
-          process(token_idx);
-          __syncwarp();
+        constexpr uint32_t kDispatchStride = kNumMPs * kNumDispatchSetupWarps;
+        const uint32_t     first_token     = mp_idx * kNumDispatchSetupWarps + dispatch_warp_idx;
+        if constexpr (kFixedNumTokens != 0 && kFixedNumTokens <= kDispatchStride) {
+          if (first_token < kFixedNumTokens) {
+            process(first_token);
+            __syncwarp();
+          }
+        } else {
+          for (uint32_t token_idx = first_token; token_idx < num_tokens; token_idx += kDispatchStride) {
+            process(token_idx);
+            __syncwarp();
+          }
         }
       };
       for_each_source_token([&](uint32_t token_idx) {
@@ -542,8 +601,15 @@ __global__ __launch_bounds__(kNumThreads,
             const uint32_t pool_token       = pool_block * kBlockM + row;
             const uint32_t ring_pool_token  = ring_pool_block * kBlockM + row;
             if (lane_idx == 0) {
-              *workspace.get_token_src_metadata_ptr(pool_token) =
-                  PackedTokenSrcMetadata::pack(source_rank_idx, source_token_idx, topk_idx, local_expert_idx);
+              auto* metadata = workspace.get_token_src_metadata_ptr(pool_token);
+              if constexpr (kPreweightRouting) {
+                const auto* weights =
+                    sym_buffer.map(input_topk_weights_buffer.get_base_ptr<float>() + token_topk, source_rank_idx);
+                *metadata = PackedTokenSrcMetadata::pack_preweighted(
+                    source_rank_idx, source_token_idx, topk_idx, __float_as_uint(*weights));
+              } else {
+                *metadata = PackedTokenSrcMetadata::pack(source_rank_idx, source_token_idx, topk_idx, local_expert_idx);
+              }
             }
             const auto* src_token =
                 sym_buffer.map(input_token_buffer.get_data_buffer(source_token_idx).get_base_ptr(), source_rank_idx);
@@ -613,58 +679,179 @@ __global__ __launch_bounds__(kNumThreads,
           // block together so its physical slot can be released promptly.
           scheduler.set_grouped_swizzle(scheduler.get_total_num_m_blocks() <= kL1RingBlocks);
         }
+        using DownScheduler = std::conditional_t<kFuseDownAndCombine,
+                                                 stage1_sched::L1TileScheduler<kBlockM,
+                                                                               kBlockN,
+                                                                               kBlockK,
+                                                                               kHidden,
+                                                                               kIntermediateHidden,
+                                                                               kNumExpertsPerRank,
+                                                                               kNumExpertsPerWave,
+                                                                               kNumMPs,
+                                                                               kNumRanks,
+                                                                               true>,
+                                                 Scheduler>;
+        DownScheduler            down_scheduler(workspace);
+        stage1_sched::L1TileDesc next_up, next_down;
+        if constexpr (kFuseDownAndCombine) {
+          down_scheduler.init_l1_dispatch_count_scheduler();
+          scheduler.fetch_next_l1_tile_desc(next_up);
+          down_scheduler.fetch_next_l1_tile_desc(next_down);
+        }
         while (true) {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
-          __musa_loop_transparent_outermost();
+          if constexpr (!kFuseDownAndCombine) {
+            __musa_loop_transparent_outermost();
+          }
 #endif
           stage1_sched::L1TileDesc next_desc;
-          const bool               has_block = scheduler.fetch_next_l1_tile_desc(next_desc);
-          if (mutlass::canonical_lane_idx() == 0) {
-            if (has_block) {
-              const auto* arrival_ptr = workspace.get_l1_arrival_count_ptr(next_desc.pool_block_idx);
-              while (ld_volatile_global(arrival_ptr) != next_desc.valid_m) {
-                __nanosleep(20);
+          if constexpr (kFuseDownAndCombine) {
+            // Every CTA owns a strided sequence of tiles in each GEMM. An
+            // unready Down tile never prevents issuing this CTA's next GateUp.
+            while (next_up.is_valid() || next_down.is_valid()) {
+              uint32_t phase = 0;
+              if (mutlass::canonical_lane_idx() == 0) {
+                if (next_down.is_valid() && ld_volatile_global(workspace.get_l2_arrival_mask_ptr(
+                                                next_down.pool_block_idx)) == kL1ConsumedFullMask) {
+                  phase = 2;
+                } else if (next_up.is_valid() && ld_volatile_global(workspace.get_l1_arrival_count_ptr(
+                                                     next_up.pool_block_idx)) == next_up.valid_m) {
+                  phase = 1;
+                } else {
+                  __nanosleep(20);
+                }
+              }
+              phase = __shfl_sync(0xffffffffu, phase, 0);
+              if (phase == 2) {
+                next_desc       = next_down;
+                next_desc.valid = 2;
+                down_scheduler.fetch_next_l1_tile_desc(next_down);
+                break;
+              }
+              if (phase == 1) {
+                next_desc = next_up;
+                scheduler.fetch_next_l1_tile_desc(next_up);
+                break;
               }
             }
-            next_desc.store_to_smem(smem_l1_tile_desc);
+            if (mutlass::canonical_lane_idx() == 0) {
+              next_desc.store_to_smem(smem_l1_tile_desc);
+              if constexpr (kPrefetchNextTile) {
+                __threadfence_block();
+              }
+            }
+          } else {
+            const bool has_block = scheduler.fetch_next_l1_tile_desc(next_desc);
+            if (mutlass::canonical_lane_idx() == 0) {
+              if (has_block) {
+                const auto* arrival_ptr = workspace.get_l1_arrival_count_ptr(next_desc.pool_block_idx);
+                while (ld_volatile_global(arrival_ptr) != next_desc.valid_m) {
+                  __nanosleep(20);
+                }
+              }
+              next_desc.store_to_smem(smem_l1_tile_desc);
+            }
           }
           __syncwarp();
-          tile_desc_sync();
-          const stage1_sched::L1TileDesc desc = stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
+          if constexpr (!kPrefetchNextTile) {
+            tile_desc_sync();
+          }
+          const stage1_sched::L1TileDesc desc =
+              kPrefetchNextTile ? next_desc : stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
           if (!desc.is_valid()) {
+            if constexpr (kPrefetchNextTile) {
+              tile_desc_sync();
+            }
             break;
           }
           const uint32_t expert_idx  = desc.local_expert_idx;
           const uint32_t n_block_idx = desc.n_block_idx;
+          const bool     is_down     = kFuseDownAndCombine && desc.valid == 2;
           const uint32_t m_base =
-              (kL1RingEnabled ? (desc.pool_block_idx & (kL1RingBlocks - 1u)) : desc.pool_block_idx) * kBlockM;
+              (!is_down && kL1RingEnabled ? (desc.pool_block_idx & (kL1RingBlocks - 1u)) : desc.pool_block_idx) *
+              kBlockM;
+          if constexpr (kFuseDownAndCombine && kFixedNumTokens == 0) {
+            if (is_down && fused.timeline && mutlass::canonical_lane_idx() == 0) {
+              if (atomic_add_global_u32(fused.timeline + 1, 1u) == 0u) {
+                fused.timeline[2] = ld_volatile_global(fused.timeline);
+              }
+            }
+          }
 
+          // Publish K0 into the next A/B stage before waiting for the consumers.
+          // The other B stage belongs to the preceding epilogue until they
+          // arrive at the tile boundary. K1 must wait for that rendezvous.
+          const uint32_t rows_to_iterate = kComputeM == kBlockM ? 1u : desc.valid_m;
           MUTLASS_PRAGMA_NO_UNROLL
-          for (uint32_t kb = 0; kb < kNumKBlocks; ++kb) {
-            const int stage = int(pipe_write.index());
-            pipeline.producer_acquire(pipe_write);
-            const uint32_t bar_id = pipeline.producer_get_barrier_id(pipe_write);
-            auto           tAsA   = sA(_, _, stage);
-            TmeLoadA::copy(&tensor_map_l1_acts,
-                           bar_id,
-                           raw_pointer_cast(tAsA.data()),
-                           static_cast<int32_t>(kb * kBlockK),
-                           static_cast<int32_t>(m_base),
-                           0,
-                           static_cast<int32_t>(kBlockK),
-                           static_cast<int32_t>(kBlockM),
-                           1);
-            auto tBsB = sB(_, _, stage);
-            TmeLoadB::copy(&tensor_map_l1_weights,
-                           bar_id,
-                           raw_pointer_cast(tBsB.data()),
-                           static_cast<int32_t>(kb * kBlockK),
-                           static_cast<int32_t>(n_block_idx * kBlockN),
-                           static_cast<int32_t>(expert_idx),
-                           static_cast<int32_t>(kBlockK),
-                           static_cast<int32_t>(kBlockN),
-                           1);
-            ++pipe_write;
+          for (uint32_t m_offset = 0; m_offset < rows_to_iterate; m_offset += kComputeM) {
+            if constexpr (kComputeM < kBlockM && !kPrefetchNextTile) {
+              if (m_offset != 0) tile_desc_sync();
+            }
+            if constexpr (kFuseDownAndCombine) {
+              if (is_down) {
+                MUTLASS_PRAGMA_NO_UNROLL
+                for (uint32_t kb = 0; kb < kNumDownKBlocks; ++kb) {
+                  const int stage = int(pipe_write.index());
+                  pipeline.producer_acquire(pipe_write);
+                  const uint32_t bar_id = pipeline.producer_get_barrier_id(pipe_write);
+                  auto           tAsA   = sA(_, _, stage);
+                  TmeLoadA::copy(&tensor_map_l2_acts,
+                                 bar_id,
+                                 raw_pointer_cast(tAsA.data()),
+                                 static_cast<int32_t>(kb * kBlockK),
+                                 static_cast<int32_t>(m_base + m_offset),
+                                 0,
+                                 static_cast<int32_t>(kBlockK),
+                                 static_cast<int32_t>(kComputeM),
+                                 1);
+                  auto tBsB = sB(_, _, stage);
+                  TmeLoadB::copy(&tensor_map_l2_weights,
+                                 bar_id,
+                                 raw_pointer_cast(tBsB.data()),
+                                 static_cast<int32_t>(kb * kBlockK),
+                                 static_cast<int32_t>(n_block_idx * kBlockN),
+                                 static_cast<int32_t>(expert_idx),
+                                 static_cast<int32_t>(kBlockK),
+                                 static_cast<int32_t>(kBlockN),
+                                 1);
+                  ++pipe_write;
+                  if constexpr (kPrefetchNextTile) {
+                    if (kb == 0) tile_desc_sync();
+                  }
+                }
+                continue;
+              }
+            }
+            MUTLASS_PRAGMA_NO_UNROLL
+            for (uint32_t kb = 0; kb < kNumKBlocks; ++kb) {
+              const int stage = int(pipe_write.index());
+              pipeline.producer_acquire(pipe_write);
+              const uint32_t bar_id = pipeline.producer_get_barrier_id(pipe_write);
+              auto           tAsA   = sA(_, _, stage);
+              TmeLoadA::copy(&tensor_map_l1_acts,
+                             bar_id,
+                             raw_pointer_cast(tAsA.data()),
+                             static_cast<int32_t>(kb * kBlockK),
+                             static_cast<int32_t>(m_base + m_offset),
+                             0,
+                             static_cast<int32_t>(kBlockK),
+                             static_cast<int32_t>(kComputeM),
+                             1);
+              auto tBsB = sB(_, _, stage);
+              TmeLoadB::copy(&tensor_map_l1_weights,
+                             bar_id,
+                             raw_pointer_cast(tBsB.data()),
+                             static_cast<int32_t>(kb * kBlockK),
+                             static_cast<int32_t>(n_block_idx * kBlockN),
+                             static_cast<int32_t>(expert_idx),
+                             static_cast<int32_t>(kBlockK),
+                             static_cast<int32_t>(kBlockN),
+                             1);
+              ++pipe_write;
+              if constexpr (kPrefetchNextTile) {
+                if (kb == 0) tile_desc_sync();
+              }
+            }
           }
         }
       } else if (is_consumer_squad) {
@@ -702,7 +889,9 @@ __global__ __launch_bounds__(kNumThreads,
 
         while (true) {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
-          __musa_loop_transparent_outermost();
+          if constexpr (!kFuseDownAndCombine) {
+            __musa_loop_transparent_outermost();
+          }
 #endif
           tile_desc_sync();
           const stage1_sched::L1TileDesc desc = stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
@@ -712,286 +901,475 @@ __global__ __launch_bounds__(kNumThreads,
           const uint32_t expert_idx     = desc.local_expert_idx;
           const uint32_t n_block_idx    = desc.n_block_idx;
           const uint32_t pool_block_idx = desc.pool_block_idx;
-          const uint32_t valid_m        = desc.valid_m;
           const uint32_t l1_ring_block  = kL1RingEnabled ? (pool_block_idx & (kL1RingBlocks - 1u)) : pool_block_idx;
 
-          TiledMma tiled_mma;
-          auto     thr_mma = tiled_mma.get_thread_slice(consumer_thread_idx);
-          auto     rAcc    = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
-          fill(rAcc, ElementAccumulator(0));
-
-          Tensor tCsA = thr_mma.partition_A(sA);
-          Tensor tCsB = thr_mma.partition_B(sB);
-          Tensor tCrA = thr_mma.make_fragment_A(tCsA);
-          Tensor tCrB = thr_mma.make_fragment_B(tCsB);
-
-          Tensor mScaleA = make_tensor(make_gmem_ptr(l1_acts_sf),
-                                       make_shape(Int<kL1RingPaddedSFTokens>{}, Int<kNumKBlocks>{}),
-                                       make_stride(Int<kNumKBlocks>{}, _1{}));
-          Tensor mScaleB = make_tensor(
-              make_gmem_ptr(l1_weights_sf),
-              make_shape(Int<kL1ShapeN / kScaleGranularityN>{}, Int<kNumKBlocks>{}, Int<kNumExpertsPerRank>{}),
-              make_stride(Int<kNumKBlocks>{}, _1{}, Int<(kL1ShapeN / kScaleGranularityN) * kNumKBlocks>{}));
-          Tensor gScaleA = local_tile(mScaleA, make_tile(Int<kScaleMsPerTile>{}), make_coord(l1_ring_block, _));
-          Tensor gScaleB =
-              local_tile(mScaleB(_, _, expert_idx), make_tile(Int<kScaleNsPerTile>{}), make_coord(n_block_idx, _));
-
-          using ScaleAViewAsCLayout = Layout<Shape<Shape<Int<kScaleGranularityM>, Int<kScaleMsPerTile>>, Int<kBlockN>>,
-                                             Stride<Stride<_0, _1>, _0>>;
-          using ScaleBViewAsCLayout = Layout<Shape<Int<kBlockM>, Shape<Int<kScaleGranularityN>, Int<kScaleNsPerTile>>>,
-                                             Stride<_0, Stride<_0, _1>>>;
-          Tensor tCgScaleA0         = thr_mma.partition_C(gScaleA(_, 0).compose(ScaleAViewAsCLayout{}));
-          Tensor tCgScaleB0         = thr_mma.partition_C(gScaleB(_, 0).compose(ScaleBViewAsCLayout{}));
-          Tensor tCrScaleA          = make_tensor_like<float>(tCgScaleA0);
-          Tensor tCrScaleB          = make_tensor_like<float>(tCgScaleB0);
-
-          using ScaleCopyAtom = Copy_Atom<MP31_ROBUST_LOAD<float>, float>;
-          auto scale_copy_a =
-              ScaleCopyAtom{}.with(make_robust_desc(l1_acts_sf, static_cast<size_t>(cosize(mScaleA.layout()))));
-          auto scale_copy_b =
-              ScaleCopyAtom{}.with(make_robust_desc(l1_weights_sf, static_cast<size_t>(cosize(mScaleB.layout()))));
-
-          using AccumTensor  = decltype(rAcc);
-          using ScaleATensor = decltype(tCrScaleA);
-          using ScaleBTensor = decltype(tCrScaleB);
-          using IterAccum    = ::mate::deep_gemm::ScalingAccumulationIterative<typename AccumTensor::engine_type,
-                                                                               typename AccumTensor::layout_type,
-                                                                               typename ScaleATensor::engine_type,
-                                                                               typename ScaleATensor::layout_type,
-                                                                               typename ScaleBTensor::engine_type,
-                                                                               typename ScaleBTensor::layout_type>;
-          const uint32_t mma_per_iter = static_cast<uint32_t>(size<2>(tCrA));
-          IterAccum      accumulation(rAcc, mma_per_iter, mma_per_iter, tCrScaleA, tCrScaleB);
-          accumulation.initializeA(scale_copy_a, tCgScaleA0, tCrScaleA);
-          accumulation.initializeB(scale_copy_b, tCgScaleB0, tCrScaleB);
-
+          const uint32_t rows_to_iterate = kComputeM == kBlockM ? 1u : desc.valid_m;
           MUTLASS_PRAGMA_NO_UNROLL
-          for (uint32_t kb = 0; kb < kNumKBlocks; ++kb) {
-            Tensor tCgScaleA = thr_mma.partition_C(gScaleA(_, kb).compose(ScaleAViewAsCLayout{}));
-            Tensor tCgScaleB = thr_mma.partition_C(gScaleB(_, kb).compose(ScaleBViewAsCLayout{}));
-            accumulation.copyA(scale_copy_a, tCgScaleA, tCrScaleA);
-            accumulation.copyB(scale_copy_b, tCgScaleB, tCrScaleB);
-            if (accumulation.prepare_if_needed()) {
-              accumulation.update_iterationAB(tCrScaleA, tCrScaleB);
-              accumulation.div_if_needAB();
+          for (uint32_t m_offset = 0; m_offset < rows_to_iterate; m_offset += kComputeM) {
+            if constexpr (kComputeM < kBlockM) {
+              if (m_offset != 0) tile_desc_sync();
             }
+            const uint32_t valid_m     = kComputeM == kBlockM ? desc.valid_m : min(kComputeM, desc.valid_m - m_offset);
+            const bool     last_stripe = kComputeM == kBlockM || m_offset + kComputeM >= desc.valid_m;
+            TiledMma       tiled_mma;
+            auto           thr_mma = tiled_mma.get_thread_slice(consumer_thread_idx);
+            auto           rAcc    = partition_fragment_C(tiled_mma, take<0, 2>(TileShape{}));
+            fill(rAcc, ElementAccumulator(0));
 
-            pipeline.consumer_wait(pipe_read, mma_squad);
-            pipeline_seq.wait();
-            const int stage = int(pipe_read.index());
-            MUTE_UNROLL
-            for (int mma_k = 0; mma_k < size<2>(tCrA); ++mma_k) {
-              gemm(tiled_mma, tCrA(_, _, mma_k, stage), tCrB(_, _, mma_k, stage), accumulation());
-            }
-            ::mate::warpsquad_commit_batch();
-            pipeline_seq.arrive();
-            accumulation.advance();
-            ::mate::warpsquad_wait();
-            pipeline.consumer_release(pipe_read, mma_squad);
-            ++pipe_read;
-          }
-          accumulation.scale_residue_if_needed(tCrScaleA, tCrScaleB);
+            Tensor tCsA = thr_mma.partition_A(sA);
+            Tensor tCsB = thr_mma.partition_B(sB);
+            Tensor tCrA = thr_mma.make_fragment_A(tCsA);
+            Tensor tCrB = thr_mma.make_fragment_B(tCsB);
 
-          if (consumer_thread_idx < int(kSwigluColumnGroupsPerTile * kBlockM)) {
-            shared.smem_output_amax[consumer_thread_idx] = 0.0f;
-          }
-          consumer_sync_async();
-          // All MMA warps have drained the tile's A/scales, so the logical pool
-          // block's physical ring slot can be recycled by the dispatcher.
-          if constexpr (kL1RingEnabled) {
-            if (consumer_thread_idx == 0) {
-              __threadfence_system_noflush();
-              atomicOr(reinterpret_cast<unsigned long long*>(
-                           __musa_ptr_gen_to_global(workspace.get_l1_consumed_mask_ptr(pool_block_idx))),
-                       static_cast<unsigned long long>(1ull << n_block_idx));
-            }
-          }
+            const bool     is_down  = kFuseDownAndCombine && desc.valid == 2;
+            const uint32_t row_base = (static_cast<uint32_t>(mma_squad) >> 1) * 128u +
+                                      ((static_cast<uint32_t>(consumer_thread_idx) & 127u) >> 3);
+            auto*         activation_scratch = reinterpret_cast<uint64_t*>(shared.smem_a.data());
+            constexpr int kAccumPerThread    = kComputeM * kBlockN / kNumMmaThreads;
+            static_assert(size(rAcc) == kAccumPerThread, "Unexpected prefill C fragment layout");
+            static_assert((kPrefetchNextTile ? kBStageBytes : sizeof(shared.smem_a) + sizeof(shared.smem_b)) >=
+                              kAccumPerThread * kNumMmaThreads * sizeof(ElementD),
+                          "Shared storage is too small for BF16 epilogue staging");
+            // Duplicate Down's 128-column weight scales into 64-column groups
+            // during weight preparation. Both phases now share one SQMMA loop.
+            const uint32_t scale_rows        = is_down ? kNumMaxPoolTokens : kL1RingPaddedSFTokens;
+            const uint32_t k_blocks          = is_down ? kNumDownKBlocks : kNumKBlocks;
+            const uint32_t weight_scale_rows = (is_down ? kHidden : kL1ShapeN) / kScaleGranularityN;
+            const float*   activation_scales = is_down ? l2_acts_sf : l1_acts_sf;
+            const float*   weight_scales     = is_down ? fused.l2_weights_sf : l1_weights_sf;
+            const uint32_t scale_pool_row    = (is_down ? pool_block_idx : l1_ring_block) * kBlockM + m_offset;
+            const uint32_t scale_pool_block  = scale_pool_row / kComputeM;
+            Tensor         mScaleA           = make_tensor(
+                make_gmem_ptr(activation_scales), make_shape(scale_rows, k_blocks), make_stride(k_blocks, _1{}));
+            Tensor mScaleB = make_tensor(make_gmem_ptr(weight_scales),
+                                         make_shape(weight_scale_rows, k_blocks, Int<kNumExpertsPerRank>{}),
+                                         make_stride(k_blocks, _1{}, weight_scale_rows * k_blocks));
+            Tensor gScaleA = local_tile(mScaleA, make_tile(Int<kScaleMsPerTile>{}), make_coord(scale_pool_block, _));
+            Tensor gScaleB = local_tile(
+                mScaleB(_, _, expert_idx), make_tile(Int<kBlockN / kScaleGranularityN>{}), make_coord(n_block_idx, _));
 
-          constexpr int kAccumPerThread      = 128;
-          constexpr int kAccumColsPerRow     = 16;
-          constexpr int kGateAccumColsPerRow = kAccumColsPerRow / 2;
-          constexpr int kPairOffset          = kGateAccumColsPerRow;
-          constexpr int kAccumRowGroups      = kAccumPerThread / kAccumColsPerRow;
-          static_assert(size(rAcc) == kAccumPerThread, "Unexpected M256 C fragment layout");
-          // Direct SiTU needs two tanh chains in addition to sigmoid.  Keeping
-          // the complete C fragment live while evaluating them makes MP31 spill
-          // all 128 accumulators repeatedly.  Once MMA has drained the A/B
-          // pipeline, stage the fragment in the unused A/B shared buffers so
-          // all 128 accumulator registers die before activation.  Pack four
-          // BF16 values per transaction to keep this fixed staging pass cheap.
-          uint64_t* activation_scratch = reinterpret_cast<uint64_t*>(shared.smem_a.data());
-          static_assert(
-              sizeof(shared.smem_a) + sizeof(shared.smem_b) >= kAccumPerThread * kNumMmaThreads * sizeof(ElementD),
-              "Stage 1 A/B shared storage is too small for SiTU activation staging");
-          if constexpr (kUseSitu) {
-            MUTE_UNROLL
-            for (int group = 0; group < kAccumPerThread / 4; ++group) {
-              const int i                                                      = group * 4;
-              activation_scratch[group * kNumMmaThreads + consumer_thread_idx] = mp31::pack_bf16x4(
-                  ElementD(rAcc(i + 0)), ElementD(rAcc(i + 1)), ElementD(rAcc(i + 2)), ElementD(rAcc(i + 3)));
-            }
-          }
-          const int      lane_idx = consumer_thread_idx % int(mutlass::NumThreadsPerWarp);
-          const uint32_t lane_col = static_cast<uint32_t>(consumer_thread_idx) & 7u;
-          // MP31 M128N128 CLayout is a four-quadrant mapping.  Each thread owns
-          // one column lane and 16-row strides inside its 128x128 quadrant;
-          // this is the exact mapping emitted by TiledMma::partition_C for the
-          // M256/N256 tile used here.  Keeping it explicit avoids constructing
-          // and evaluating an identity C tensor twice in the epilogue.
-          const uint32_t quadrant        = static_cast<uint32_t>(mma_squad);
-          const uint32_t quadrant_thread = static_cast<uint32_t>(consumer_thread_idx) & 127u;
-          const uint32_t row_base        = (quadrant >> 1) * 128u + (quadrant_thread >> 3);
-          const uint32_t col_base        = (quadrant & 1u) * 128u + (quadrant_thread & 7u);
-          MUTE_UNROLL
-          for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
-            const int      first_gate_i = row_group * kAccumColsPerRow;
-            const uint32_t row          = row_base + static_cast<uint32_t>(row_group * 16);
-            const uint32_t first_col    = col_base;
-            const uint32_t swiglu_group = first_col / kSwigluPairCols;
-            const bool     group_valid  = row < valid_m;
-            float          local_amax   = 0.0f;
-            if (group_valid) {
-              static_assert(kGateAccumColsPerRow % 4 == 0,
-                            "Burst4 activation requires groups of four accumulator columns");
+            using ScaleAViewAsCLayout =
+                Layout<Shape<Shape<Int<kScaleGranularityM>, Int<kScaleMsPerTile>>, Int<kBlockN>>,
+                       Stride<Stride<_0, _1>, _0>>;
+            using ScaleBViewAsCLayout =
+                Layout<Shape<Int<kComputeM>, Shape<Int<kScaleGranularityN>, Int<kBlockN / kScaleGranularityN>>>,
+                       Stride<_0, Stride<_0, _1>>>;
+            Tensor tCgScaleA0 = thr_mma.partition_C(gScaleA(_, 0).compose(ScaleAViewAsCLayout{}));
+            Tensor tCgScaleB0 = thr_mma.partition_C(gScaleB(_, 0).compose(ScaleBViewAsCLayout{}));
+            Tensor tCrScaleA  = make_tensor_like<float>(tCgScaleA0);
+            Tensor tCrScaleB  = make_tensor_like<float>(tCgScaleB0);
+
+            using ScaleCopyAtom = Copy_Atom<MP31_ROBUST_LOAD<float>, float>;
+            auto scale_copy_a   = ScaleCopyAtom{}.with(
+                make_robust_desc(activation_scales, static_cast<size_t>(cosize(mScaleA.layout()))));
+            auto scale_copy_b =
+                ScaleCopyAtom{}.with(make_robust_desc(weight_scales, static_cast<size_t>(cosize(mScaleB.layout()))));
+
+            using AccumTensor  = decltype(rAcc);
+            using ScaleATensor = decltype(tCrScaleA);
+            using ScaleBTensor = decltype(tCrScaleB);
+            using IterAccum    = ::mate::deep_gemm::ScalingAccumulationIterative<typename AccumTensor::engine_type,
+                                                                                 typename AccumTensor::layout_type,
+                                                                                 typename ScaleATensor::engine_type,
+                                                                                 typename ScaleATensor::layout_type,
+                                                                                 typename ScaleBTensor::engine_type,
+                                                                                 typename ScaleBTensor::layout_type>;
+            const uint32_t mma_per_iter = static_cast<uint32_t>(size<2>(tCrA));
+            IterAccum      accumulation(rAcc, mma_per_iter, mma_per_iter, tCrScaleA, tCrScaleB);
+            accumulation.initializeA(scale_copy_a, tCgScaleA0, tCrScaleA);
+            accumulation.initializeB(scale_copy_b, tCgScaleB0, tCrScaleB);
+
+            MUTLASS_PRAGMA_NO_UNROLL
+            for (uint32_t kb = 0; kb < k_blocks; ++kb) {
+              Tensor tCgScaleA = thr_mma.partition_C(gScaleA(_, kb).compose(ScaleAViewAsCLayout{}));
+              Tensor tCgScaleB = thr_mma.partition_C(gScaleB(_, kb).compose(ScaleBViewAsCLayout{}));
+              accumulation.copyA(scale_copy_a, tCgScaleA, tCrScaleA);
+              accumulation.copyB(scale_copy_b, tCgScaleB, tCrScaleB);
+              if (accumulation.prepare_if_needed()) {
+                accumulation.update_iterationAB(tCrScaleA, tCrScaleB);
+                accumulation.div_if_needAB();
+              }
+
+              pipeline.consumer_wait(pipe_read, mma_squad);
+              pipeline_seq.wait();
+              const int stage = int(pipe_read.index());
               MUTE_UNROLL
-              for (int col_group = 0; col_group < kGateAccumColsPerRow; col_group += 4) {
-                const int gate_i = first_gate_i + col_group;
-                if constexpr (kUseSitu) {
-                  // Stage 1 is already at the MP31 register limit.  Finish and
-                  // write the gate activation before loading the up values so
-                  // the two transcendental chains do not overlap their live
-                  // ranges and spill to private memory.
-                  float4 gate =
-                      mp31::unpack_bf16x4(activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx]);
-                  const float4 gate_sigmoid = mp31::activation_sigmoid_via_tanh_bst4(gate);
-                  gate                      = mul(__frcp_rn(activation_beta), gate);
-                  gate                      = mp31::activation_tanh_bst4(gate);
-                  gate                      = mul(activation_beta, gate);
-                  gate                      = mul(gate, gate_sigmoid);
-                  float4 up                 = mp31::unpack_bf16x4(
-                      activation_scratch[((gate_i + kPairOffset) / 4) * kNumMmaThreads + consumer_thread_idx]);
-                  if constexpr (kUseSituLinear) {
-                    up = mul(activation_linear_beta,
-                             mp31::activation_tanh_bst4(mul(__frcp_rn(activation_linear_beta), up)));
-                  }
-                  const float y0 = static_cast<float>(ElementD(up.x * gate.x));
-                  local_amax     = fmaxf(local_amax, fabsf(y0));
-                  const float y1 = static_cast<float>(ElementD(up.y * gate.y));
-                  local_amax     = fmaxf(local_amax, fabsf(y1));
-                  const float y2 = static_cast<float>(ElementD(up.z * gate.z));
-                  local_amax     = fmaxf(local_amax, fabsf(y2));
-                  const float y3 = static_cast<float>(ElementD(up.w * gate.w));
-                  local_amax     = fmaxf(local_amax, fabsf(y3));
-                  activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx] =
-                      mp31::pack_bf16x4(ElementD(y0), ElementD(y1), ElementD(y2), ElementD(y3));
-                } else {
-                  float gate_values[4];
-                  float up_values[4];
-                  MUTE_UNROLL
-                  for (int i = 0; i < 4; ++i) {
-                    ElementD gate_bf16 = ElementD(rAcc(gate_i + i));
-                    float    up        = static_cast<float>(ElementD(rAcc(gate_i + kPairOffset + i)));
-                    if (activation_clamp >= 0.0f) {
-                      gate_bf16 = ElementD(fminf(static_cast<float>(gate_bf16), activation_clamp));
-                      up        = fminf(fmaxf(up, -activation_clamp), activation_clamp);
-                    }
-                    gate_values[i] = static_cast<float>(gate_bf16);
-                    up_values[i]   = up;
-                  }
-                  const float4 gate       = make_float4(gate_values[0], gate_values[1], gate_values[2], gate_values[3]);
-                  const float4 up         = make_float4(up_values[0], up_values[1], up_values[2], up_values[3]);
-                  float4       gate_act   = mul(gate, mp31::activation_sigmoid_bst4(gate));
-                  gate_act.x              = static_cast<float>(ElementD(gate_act.x));
-                  gate_act.y              = static_cast<float>(ElementD(gate_act.y));
-                  gate_act.z              = static_cast<float>(ElementD(gate_act.z));
-                  gate_act.w              = static_cast<float>(ElementD(gate_act.w));
-                  const float4 output     = mul(up, gate_act);
-                  const float  outputs[4] = {
-                      static_cast<float>(ElementD(output.x)),
-                      static_cast<float>(ElementD(output.y)),
-                      static_cast<float>(ElementD(output.z)),
-                      static_cast<float>(ElementD(output.w)),
-                  };
-                  MUTE_UNROLL
-                  for (int i = 0; i < 4; ++i) {
-                    rAcc(gate_i + i) = outputs[i];
-                    local_amax       = fmaxf(local_amax, fabsf(outputs[i]));
+              for (int mma_k = 0; mma_k < size<2>(tCrA); ++mma_k) {
+                gemm(tiled_mma, tCrA(_, _, mma_k, stage), tCrB(_, _, mma_k, stage), accumulation());
+              }
+              ::mate::warpsquad_commit_batch();
+              pipeline_seq.arrive();
+              accumulation.advance();
+              ::mate::warpsquad_wait();
+              pipeline.consumer_release(pipe_read, mma_squad);
+              ++pipe_read;
+            }
+            accumulation.scale_residue_if_needed(tCrScaleA, tCrScaleB);
+            if constexpr (kFuseDownAndCombine) {
+              // All squads must finish reading the previous tile before its
+              // last B stage becomes scratch. The loader may refill the other
+              // stage with K0 but cannot overwrite this one until the next
+              // tile boundary.
+              consumer_sync_async();
+              if constexpr (kPrefetchNextTile) {
+                const int  scratch_stage = int(pipe_read.index()) ^ 1;
+                const auto released_b    = sB(_, _, scratch_stage);
+                activation_scratch       = reinterpret_cast<uint64_t*>(raw_pointer_cast(released_b.data()));
+              }
+              if (is_down) {
+                MUTE_UNROLL
+                for (int group = 0; group < kAccumPerThread / 4; ++group) {
+                  const uint32_t row = row_base + (group / 4) * 16u;
+                  if (row < valid_m) {
+                    const int i                                                      = group * 4;
+                    activation_scratch[group * kNumMmaThreads + consumer_thread_idx] = mp31::pack_bf16x4(
+                        ElementD(rAcc(i)), ElementD(rAcc(i + 1)), ElementD(rAcc(i + 2)), ElementD(rAcc(i + 3)));
                   }
                 }
               }
             }
-            const float reduced_amax = octet_reduce_max(local_amax, lane_idx);
-            if (group_valid && lane_col == 0) {
-              shared.smem_output_amax[swiglu_group * kBlockM + row] = reduced_amax;
-            }
-          }
-          consumer_sync();
 
-          if (consumer_thread_idx < int(valid_m)) {
-            const uint32_t row        = static_cast<uint32_t>(consumer_thread_idx);
-            const uint64_t row_global = static_cast<uint64_t>(pool_block_idx) * kBlockM + row;
-            const float    amax  = fmaxf(fmaxf(shared.smem_output_amax[row], shared.smem_output_amax[kBlockM + row]),
-                                     kSGLangSwiGLUFP8AmaxFloor);
-            const float    scale = amax / kFinfoAmaxE4M3;
-            atomicExch(reinterpret_cast<unsigned int*>(__musa_ptr_gen_to_shared(shared.smem_output_amax.data() + row)),
-                       __float_as_uint(scale));
-            l2_acts_sf[row_global * (kIntermediateHidden / kBlockK) + n_block_idx] = scale;
-          }
-          consumer_sync_async();
-
-          MUTE_UNROLL
-          for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
-            const int      first_gate_i = row_group * kAccumColsPerRow;
-            const uint32_t row          = row_base + static_cast<uint32_t>(row_group * 16);
-            if (row >= valid_m) {
-              continue;
+            if constexpr (kFuseDownAndCombine) {
+              if (is_down) {
+                auto          cD               = make_identity_tensor(make_shape(Int<kComputeM>{}, Int<kBlockN>{}));
+                auto          tCcD             = thr_mma.partition_C(cD);
+                constexpr int kAccumColsPerRow = 16;
+                constexpr int kAccumRowGroups  = kAccumPerThread / kAccumColsPerRow;
+                constexpr int kAccumColStride  = 8;
+                static_assert(size(rAcc) == kAccumPerThread, "Unexpected prefill C fragment layout");
+                static_assert(sizeof(ElementD) == 2, "Stage 2 2D store expects 16-bit output");
+                MUTLASS_PRAGMA_NO_UNROLL
+                for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
+                  const int      first_i     = row_group * kAccumColsPerRow;
+                  const auto     first_coord = tCcD(first_i);
+                  const uint32_t row         = static_cast<uint32_t>(get<0>(first_coord));
+                  if (row >= valid_m) {
+                    continue;
+                  }
+                  const uint32_t pool_token_idx = pool_block_idx * kBlockM + m_offset + row;
+                  const auto     metadata       = *workspace.get_token_src_metadata_ptr(pool_token_idx);
+                  const auto destination = combine_token_buffer.get_rank_buffer(metadata.topk_idx<kPreweightRouting>())
+                                               .get_data_buffer(metadata.token_idx<kPreweightRouting>());
+                  auto* destination_ptr =
+                      sym_buffer.map(destination.template get_base_ptr<ElementD>() + n_block_idx * kBlockN,
+                                     metadata.rank_idx<kPreweightRouting>());
+                  // The MP31 CLayout is first_col + col_group * 8. One B512 2D
+                  // store covers all 16 accumulator columns in the row group.
+                  constexpr int kStoreCols = 16;
+                  static_assert(kAccumColsPerRow % kStoreCols == 0);
+                  const uint32_t first_col = static_cast<uint32_t>(get<1>(first_coord));
+                  MUTE_UNROLL
+                  for (int store_group = 0; store_group < kAccumColsPerRow / kStoreCols; ++store_group) {
+                    PrefillStage2LsuStoreFragment store_fragment;
+                    MUTE_UNROLL
+                    for (int c = 0; c < kStoreCols; c += 4) {
+                      const int      i    = first_i + store_group * kStoreCols + c;
+                      const uint64_t bf16 = activation_scratch[(i / 4) * kNumMmaThreads + consumer_thread_idx];
+                      MUTE_UNROLL
+                      for (int lane = 0; lane < 4; ++lane) {
+                        store_fragment[c + lane] = static_cast<uint16_t>(bf16 >> (lane * 16));
+                      }
+                    }
+                    prefill_stage2_lsu_store_2d_i32_i16(
+                        store_fragment,
+                        reinterpret_cast<uint16_t*>(destination_ptr + first_col +
+                                                    store_group * kStoreCols * kAccumColStride),
+                        sizeof(ElementD),
+                        kStoreCols,
+                        kAccumColStride * sizeof(ElementD));
+                  }
+                }
+                consumer_sync_async();
+                continue;
+              }
             }
-            const volatile float* scale_ptr =
-                reinterpret_cast<const volatile float*>(__musa_ptr_gen_to_shared(shared.smem_output_amax.data() + row));
-            const float    scale      = *scale_ptr;
-            const float    scale_inv  = __frcp_rn(scale);
-            const uint64_t row_global = static_cast<uint64_t>(pool_block_idx) * kBlockM + row;
-            if constexpr (kUseSitu) {
+
+            if (consumer_thread_idx < int(kSwigluColumnGroupsPerTile * kComputeM)) {
+              shared.smem_output_amax[consumer_thread_idx] = 0.0f;
+            }
+            consumer_sync_async();
+            // All MMA warps have drained the tile's A/scales, so the logical pool
+            // block's physical ring slot can be recycled by the dispatcher.
+            if constexpr (kL1RingEnabled) {
+              if (last_stripe && consumer_thread_idx == 0) {
+                __threadfence_system_noflush();
+                atomicOr(reinterpret_cast<unsigned long long*>(
+                             __musa_ptr_gen_to_global(workspace.get_l1_consumed_mask_ptr(pool_block_idx))),
+                         static_cast<unsigned long long>(1ull << n_block_idx));
+              }
+            }
+
+            constexpr int kAccumColsPerRow     = 16;
+            constexpr int kGateAccumColsPerRow = kAccumColsPerRow / 2;
+            constexpr int kPairOffset          = kGateAccumColsPerRow;
+            constexpr int kAccumRowGroups      = kAccumPerThread / kAccumColsPerRow;
+            // Direct SiTU needs two tanh chains in addition to sigmoid.  Keeping
+            // the complete C fragment live while evaluating them makes MP31 spill
+            // all 128 accumulators repeatedly.  Once MMA has drained the A/B
+            // pipeline, stage the fragment in the unused A/B shared buffers so
+            // all 128 accumulator registers die before activation.  Pack four
+            // BF16 values per transaction to keep this fixed staging pass cheap.
+            if constexpr (kUseSitu && !kFuseDownAndCombine) {
               MUTE_UNROLL
-              for (int col_group = 0; col_group < kGateAccumColsPerRow; col_group += 4) {
-                const int    gate_i = first_gate_i + col_group;
-                const float4 values =
-                    mp31::unpack_bf16x4(activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx]);
-                const float unpacked[4] = {values.x, values.y, values.z, values.w};
+              for (int group = 0; group < kAccumPerThread / 4; ++group) {
+                const int i                                                      = group * 4;
+                activation_scratch[group * kNumMmaThreads + consumer_thread_idx] = mp31::pack_bf16x4(
+                    ElementD(rAcc(i + 0)), ElementD(rAcc(i + 1)), ElementD(rAcc(i + 2)), ElementD(rAcc(i + 3)));
+              }
+            }
+            const int      lane_idx = consumer_thread_idx % int(mutlass::NumThreadsPerWarp);
+            const uint32_t lane_col = static_cast<uint32_t>(consumer_thread_idx) & 7u;
+            // MP31 M32/M64/M128 SQMMA atoms share the eight-lane column
+            // grouping and 16-row stride. The M256 tile repeats the M128 atom
+            // along M, which is reflected in row_base above.
+            const uint32_t quadrant        = static_cast<uint32_t>(mma_squad);
+            const uint32_t quadrant_thread = static_cast<uint32_t>(consumer_thread_idx) & 127u;
+            const uint32_t col_base        = (quadrant & 1u) * 128u + (quadrant_thread & 7u);
+            MUTE_UNROLL
+            for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
+              const int      first_gate_i = row_group * kAccumColsPerRow;
+              const uint32_t row          = row_base + static_cast<uint32_t>(row_group * 16);
+              const uint32_t first_col    = col_base;
+              const uint32_t swiglu_group = first_col / kSwigluPairCols;
+              const bool     group_valid  = row < valid_m;
+              float          local_amax   = 0.0f;
+              if (group_valid) {
+                static_assert(kGateAccumColsPerRow % 4 == 0,
+                              "Burst4 activation requires groups of four accumulator columns");
                 MUTE_UNROLL
-                for (int i = 0; i < 4; ++i) {
-                  const uint32_t col = col_base + static_cast<uint32_t>((col_group + i) * 8);
+                for (int col_group = 0; col_group < kGateAccumColsPerRow; col_group += 4) {
+                  const int gate_i = first_gate_i + col_group;
+                  if constexpr (kUseSitu) {
+                    // Stage 1 is already at the MP31 register limit.  Finish and
+                    // write the gate activation before loading the up values so
+                    // the two transcendental chains do not overlap their live
+                    // ranges and spill to private memory.
+                    float4 gate =
+                        mp31::unpack_bf16x4(activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx]);
+                    const float4 gate_sigmoid = mp31::activation_sigmoid_via_tanh_bst4(gate);
+                    gate                      = mul(__frcp_rn(activation_beta), gate);
+                    gate                      = mp31::activation_tanh_bst4(gate);
+                    gate                      = mul(activation_beta, gate);
+                    gate                      = mul(gate, gate_sigmoid);
+                    float4 up                 = mp31::unpack_bf16x4(
+                        activation_scratch[((gate_i + kPairOffset) / 4) * kNumMmaThreads + consumer_thread_idx]);
+                    if constexpr (kUseSituLinear) {
+                      up = mul(activation_linear_beta,
+                               mp31::activation_tanh_bst4(mul(__frcp_rn(activation_linear_beta), up)));
+                    }
+                    const float y0 = static_cast<float>(ElementD(up.x * gate.x));
+                    local_amax     = fmaxf(local_amax, fabsf(y0));
+                    const float y1 = static_cast<float>(ElementD(up.y * gate.y));
+                    local_amax     = fmaxf(local_amax, fabsf(y1));
+                    const float y2 = static_cast<float>(ElementD(up.z * gate.z));
+                    local_amax     = fmaxf(local_amax, fabsf(y2));
+                    const float y3 = static_cast<float>(ElementD(up.w * gate.w));
+                    local_amax     = fmaxf(local_amax, fabsf(y3));
+                    activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx] =
+                        mp31::pack_bf16x4(ElementD(y0), ElementD(y1), ElementD(y2), ElementD(y3));
+                  } else {
+                    float gate_values[4];
+                    float up_values[4];
+                    MUTE_UNROLL
+                    for (int i = 0; i < 4; ++i) {
+                      ElementD gate_bf16 = ElementD(rAcc(gate_i + i));
+                      float    up        = static_cast<float>(ElementD(rAcc(gate_i + kPairOffset + i)));
+                      if constexpr (kFixedNumTokens == 0) {
+                        if (activation_clamp >= 0.0f) {
+                          gate_bf16 = ElementD(fminf(static_cast<float>(gate_bf16), activation_clamp));
+                          up        = fminf(fmaxf(up, -activation_clamp), activation_clamp);
+                        }
+                      }
+                      gate_values[i] = static_cast<float>(gate_bf16);
+                      up_values[i]   = up;
+                    }
+                    const float4 gate     = make_float4(gate_values[0], gate_values[1], gate_values[2], gate_values[3]);
+                    const float4 up       = make_float4(up_values[0], up_values[1], up_values[2], up_values[3]);
+                    float4       gate_act = mul(gate, mp31::activation_sigmoid_bst4(gate));
+                    gate_act.x            = static_cast<float>(ElementD(gate_act.x));
+                    gate_act.y            = static_cast<float>(ElementD(gate_act.y));
+                    gate_act.z            = static_cast<float>(ElementD(gate_act.z));
+                    gate_act.w            = static_cast<float>(ElementD(gate_act.w));
+                    const float4 output   = mul(up, gate_act);
+                    const float  outputs[4] = {
+                        static_cast<float>(ElementD(output.x)),
+                        static_cast<float>(ElementD(output.y)),
+                        static_cast<float>(ElementD(output.z)),
+                        static_cast<float>(ElementD(output.w)),
+                    };
+                    if constexpr (kFuseDownAndCombine) {
+                      activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx] = mp31::pack_bf16x4(
+                          ElementD(outputs[0]), ElementD(outputs[1]), ElementD(outputs[2]), ElementD(outputs[3]));
+                    }
+                    MUTE_UNROLL
+                    for (int i = 0; i < 4; ++i) {
+                      if constexpr (!kFuseDownAndCombine) {
+                        rAcc(gate_i + i) = outputs[i];
+                      }
+                      local_amax = fmaxf(local_amax, fabsf(outputs[i]));
+                    }
+                  }
+                }
+              }
+              const float reduced_amax = octet_reduce_max(local_amax, lane_idx);
+              if (group_valid && lane_col == 0) {
+                shared.smem_output_amax[swiglu_group * kComputeM + row] = reduced_amax;
+              }
+            }
+            consumer_sync();
+
+            if (consumer_thread_idx < int(valid_m)) {
+              const uint32_t row        = static_cast<uint32_t>(consumer_thread_idx);
+              const uint64_t row_global = static_cast<uint64_t>(pool_block_idx) * kBlockM + m_offset + row;
+              const float    amax = fmaxf(fmaxf(shared.smem_output_amax[row], shared.smem_output_amax[kComputeM + row]),
+                                       kSGLangSwiGLUFP8AmaxFloor);
+              const float    scale       = amax / kFinfoAmaxE4M3;
+              float          quant_param = scale;
+              float          down_scale  = scale;
+              if constexpr (kPreweightRouting) {
+                const uint32_t weight_bits = workspace.get_token_src_metadata_ptr(row_global)->preweight_bits();
+                const float    weight_abs  = fabsf(__uint_as_float(weight_bits));
+                // Match the minimum positive scale used by ScalingAccumulationIterative.
+                constexpr float kMinDownScale  = 1.0e-16f;
+                const float     weighted_scale = scale * weight_abs;
+                down_scale                     = fmaxf(weighted_scale, kMinDownScale);
+                quant_param = weighted_scale >= kMinDownScale ? __frcp_rn(scale) : weight_abs / kMinDownScale;
+                // The amax contributions are consumed. Reuse the second row slot for the route sign.
+                atomicExch(reinterpret_cast<unsigned int*>(
+                               __musa_ptr_gen_to_shared(shared.smem_output_amax.data() + kComputeM + row)),
+                           weight_bits);
+              }
+              atomicExch(
+                  reinterpret_cast<unsigned int*>(__musa_ptr_gen_to_shared(shared.smem_output_amax.data() + row)),
+                  __float_as_uint(quant_param));
+              l2_acts_sf[row_global * (kIntermediateHidden / kBlockK) + n_block_idx] = down_scale;
+            }
+            consumer_sync_async();
+
+#if defined(MATE_MEGA_MOE_FUSED_BUILD)
+            MUTLASS_PRAGMA_NO_UNROLL
+#else
+            MUTE_UNROLL
+#endif
+            for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
+              const int      first_gate_i = row_group * kAccumColsPerRow;
+              const uint32_t row          = row_base + static_cast<uint32_t>(row_group * 16);
+              if (row >= valid_m) {
+                continue;
+              }
+              const volatile float* scale_ptr = reinterpret_cast<const volatile float*>(
+                  __musa_ptr_gen_to_shared(shared.smem_output_amax.data() + row));
+              const float    quant_param = *scale_ptr;
+              const float    scale_inv   = kPreweightRouting ? quant_param : __frcp_rn(quant_param);
+              const uint64_t row_global  = static_cast<uint64_t>(pool_block_idx) * kBlockM + m_offset + row;
+              if constexpr (kFuseDownAndCombine) {
+                static_assert(kGateAccumColsPerRow == 8 && kSwigluGran == 64);
+                uint32_t packed[2] = {};
+                MUTE_UNROLL
+                for (int group = 0; group < 2; ++group) {
+                  const int    gate_i = first_gate_i + group * 4;
+                  const float4 values =
+                      mp31::unpack_bf16x4(activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx]);
+                  const float4 normalized = mul(scale_inv, values);
+                  const float4 clamped    = make_float4(clamp_fp8_e4m3(normalized.x),
+                                                     clamp_fp8_e4m3(normalized.y),
+                                                     clamp_fp8_e4m3(normalized.z),
+                                                     clamp_fp8_e4m3(normalized.w));
+                  packed[group]           = __musa_cvt_float4_to_fp8x4(clamped, __MT_SATFINITE, __MT_E4M3);
+                }
+                const uint2    contiguous = pack_contiguous_fp8_octet(packed[0], packed[1], lane_col);
+                const uint32_t output_col =
+                    n_block_idx * kOutputColsPerTile + (col_base / kSwigluPairCols) * kSwigluGran + lane_col * 8;
+                auto*    output = reinterpret_cast<uint2*>(l2_acts + row_global * kIntermediateHidden + output_col);
+                uint64_t packed_output =
+                    static_cast<uint64_t>(contiguous.x) | (static_cast<uint64_t>(contiguous.y) << 32);
+                if constexpr (kPreweightRouting) {
+                  const volatile uint32_t* weight_bits = reinterpret_cast<const volatile uint32_t*>(
+                      __musa_ptr_gen_to_shared(shared.smem_output_amax.data() + kComputeM + row));
+                  if (*weight_bits & 0x80000000u) {
+                    packed_output ^= 0x8080808080808080ull;
+                  }
+                }
+                *reinterpret_cast<uint64_t*>(output) = packed_output;
+              } else if constexpr (kUseSitu) {
+                MUTE_UNROLL
+                for (int col_group = 0; col_group < kGateAccumColsPerRow; col_group += 4) {
+                  const int    gate_i = first_gate_i + col_group;
+                  const float4 values =
+                      mp31::unpack_bf16x4(activation_scratch[(gate_i / 4) * kNumMmaThreads + consumer_thread_idx]);
+                  const float unpacked[4] = {values.x, values.y, values.z, values.w};
+                  MUTE_UNROLL
+                  for (int i = 0; i < 4; ++i) {
+                    const uint32_t col = col_base + static_cast<uint32_t>((col_group + i) * 8);
+                    const uint32_t output_col =
+                        n_block_idx * kOutputColsPerTile + (col / kSwigluPairCols) * kSwigluGran + col % kSwigluGran;
+                    const auto quantized = static_cast<mutlass::float_e4m3_t>(clamp_fp8_e4m3(unpacked[i] * scale_inv));
+                    l2_acts[row_global * static_cast<uint64_t>(kIntermediateHidden) + output_col] = quantized;
+                  }
+                }
+              } else {
+                MUTE_UNROLL
+                for (int col_group = 0; col_group < kGateAccumColsPerRow; ++col_group) {
+                  const int      gate_i = first_gate_i + col_group;
+                  const uint32_t col    = col_base + static_cast<uint32_t>(col_group * 8);
                   const uint32_t output_col =
                       n_block_idx * kOutputColsPerTile + (col / kSwigluPairCols) * kSwigluGran + col % kSwigluGran;
-                  const auto quantized = static_cast<mutlass::float_e4m3_t>(clamp_fp8_e4m3(unpacked[i] * scale_inv));
+                  const float y         = rAcc(gate_i);
+                  const auto  quantized = static_cast<mutlass::float_e4m3_t>(clamp_fp8_e4m3(y * scale_inv));
                   l2_acts[row_global * static_cast<uint64_t>(kIntermediateHidden) + output_col] = quantized;
                 }
               }
-            } else {
-              MUTE_UNROLL
-              for (int col_group = 0; col_group < kGateAccumColsPerRow; ++col_group) {
-                const int      gate_i = first_gate_i + col_group;
-                const uint32_t col    = col_base + static_cast<uint32_t>(col_group * 8);
-                const uint32_t output_col =
-                    n_block_idx * kOutputColsPerTile + (col / kSwigluPairCols) * kSwigluGran + col % kSwigluGran;
-                const float y         = rAcc(gate_i);
-                const auto  quantized = static_cast<mutlass::float_e4m3_t>(clamp_fp8_e4m3(y * scale_inv));
-                l2_acts[row_global * static_cast<uint64_t>(kIntermediateHidden) + output_col] = quantized;
+            }
+            // Each writer publishes its local FP8/scale stores before the CTA's
+            // lane zero makes the tile visible to Down producers on other MPs.
+            if constexpr (kFuseDownAndCombine) {
+              if (row_base < valid_m || consumer_thread_idx < int(valid_m)) {
+                __threadfence();
               }
             }
-          }
-          consumer_sync_async();
+            consumer_sync_async();
 
-          if (consumer_thread_idx == 0) {
-            __threadfence_system_noflush();
-            atomicOr(reinterpret_cast<unsigned long long*>(
-                         __musa_ptr_gen_to_global(workspace.get_l2_arrival_mask_ptr(pool_block_idx))),
-                     1ull << n_block_idx);
+            if (last_stripe && consumer_thread_idx == 0) {
+              if constexpr (kFuseDownAndCombine && kFixedNumTokens == 0) {
+                if (fused.timeline) {
+                  atomic_add_global_u32(fused.timeline, 1u);
+                }
+              }
+              __threadfence_system_noflush();
+              atomicOr(reinterpret_cast<unsigned long long*>(
+                           __musa_ptr_gen_to_global(workspace.get_l2_arrival_mask_ptr(pool_block_idx))),
+                       1ull << n_block_idx);
+            }
+            consumer_sync_async();
           }
-          consumer_sync_async();
         }
       }
     }
+  }
+
+  if constexpr (kFuseDownAndCombine) {
+    // All Down CTAs and peer writes have finished before reading local partials.
+    __threadfence_system_noflush();
+    mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 2, 3, true>(
+        workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
+    run_prefill_combine<kNumMaxTokensPerRank,
+                        kHidden,
+                        kIntermediateHidden,
+                        kNumExperts,
+                        kNumTopk,
+                        kNumMaxPoolTokens,
+                        kNumMaxPoolTokens,
+                        kL1RingTokens,
+                        kNumMPs,
+                        kNumRanks,
+                        kNumThreads,
+                        4,
+                        kPreweightRouting,
+                        kFixedNumTokens>(sym_buffer, num_tokens, fused.output);
+    clear_prefill_split_workspace<kNumExperts, kNumRanks, kNumMPs, kNumThreads>(workspace);
+    __threadfence_system_noflush();
+    mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 3, 4, true>(
+        workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
   }
 }
 

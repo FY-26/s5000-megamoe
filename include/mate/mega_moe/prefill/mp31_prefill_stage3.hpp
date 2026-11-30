@@ -21,11 +21,13 @@ template <uint32_t kNumMaxTokensPerRank,
           uint32_t kNumL1RingTokens,
           uint32_t kNumMPs,
           uint32_t kNumRanks,
-          uint32_t kNumThreads = 256>
-__global__ __launch_bounds__(kNumThreads,
-                             1) void mp31_prefill_stage3_impl(const layout::SymBuffer<kNumRanks> sym_buffer,
-                                                              const uint32_t                     num_tokens,
-                                                              mutlass::bfloat16_t*               output) {
+          uint32_t kNumThreads         = 256,
+          uint32_t kHiddenTilesPerTask = 0,
+          bool     kPreweightRouting   = false,
+          uint32_t kFixedNumTokens     = 0>
+__device__ __forceinline__ void run_prefill_combine(const layout::SymBuffer<kNumRanks>& sym_buffer,
+                                                    uint32_t                            num_tokens,
+                                                    mutlass::bfloat16_t*                output) {
   const auto buffer_layout             = unified::BufferLayout(sym_buffer.get_base_ptr(),
                                                    kNumRanks,
                                                    kNumExperts,
@@ -49,20 +51,27 @@ __global__ __launch_bounds__(kNumThreads,
   const uint32_t warp_idx = threadIdx.x / mutlass::NumThreadsPerWarp;
   const uint32_t lane_idx = threadIdx.x % mutlass::NumThreadsPerWarp;
 
-  for (uint32_t token_idx = blockIdx.x * kNumWarps + warp_idx; token_idx < num_tokens;
-       token_idx += kNumMPs * kNumWarps) {
+  constexpr uint32_t kTilesPerTask  = kHiddenTilesPerTask == 0 ? kNumHiddenWarpTiles : kHiddenTilesPerTask;
+  constexpr uint32_t kTasksPerToken = math::constexpr_ceil_div(kNumHiddenWarpTiles, kTilesPerTask);
+  const uint32_t     task_count     = (kFixedNumTokens == 0 ? num_tokens : kFixedNumTokens) * kTasksPerToken;
+  for (uint32_t task = blockIdx.x * kNumWarps + warp_idx; task < task_count; task += kNumMPs * kNumWarps) {
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
     __musa_loop_transparent_outermost();
 #endif
-    const auto  topk_idx_data     = input_topk_idx_buffer.get_data_buffer(token_idx);
-    const auto  topk_weights_data = input_topk_weights_buffer.get_data_buffer(token_idx);
-    const auto* topk_idx_ptr      = topk_idx_data.get_base_ptr<int64_t>();
-    const auto* topk_weights_ptr  = topk_weights_data.get_base_ptr<float>();
+    const uint32_t token_idx         = task / kTasksPerToken;
+    const uint32_t first_tile        = (task % kTasksPerToken) * kTilesPerTask;
+    const auto     topk_idx_data     = input_topk_idx_buffer.get_data_buffer(token_idx);
+    const auto     topk_weights_data = input_topk_weights_buffer.get_data_buffer(token_idx);
+    const auto*    topk_idx_ptr      = topk_idx_data.get_base_ptr<int64_t>();
+    const auto*    topk_weights_ptr  = topk_weights_data.get_base_ptr<float>();
 
-    for (uint32_t hidden_tile_idx = 0; hidden_tile_idx < kNumHiddenWarpTiles; ++hidden_tile_idx) {
-      const uint32_t packed_idx = hidden_tile_idx * mutlass::NumThreadsPerWarp + lane_idx;
-      if (packed_idx >= kNumPackedLoads) {
-        continue;
+    for (uint32_t tile = 0; tile < kTilesPerTask; ++tile) {
+      const uint32_t packed_idx = (first_tile + tile) * mutlass::NumThreadsPerWarp + lane_idx;
+      if constexpr (kFixedNumTokens == 0 ||
+                    kTasksPerToken * kTilesPerTask * mutlass::NumThreadsPerWarp != kNumPackedLoads) {
+        if (packed_idx >= kNumPackedLoads) {
+          continue;
+        }
       }
 
       int4                packed_output = make_int4(0, 0, 0, 0);
@@ -74,17 +83,22 @@ __global__ __launch_bounds__(kNumThreads,
         if (expert_idx < 0) {
           continue;
         }
-        const float  route_weight = __ldg(topk_weights_ptr + topk_idx);
-        const auto   partial      = combine_token_buffer.get_rank_buffer(topk_idx).get_data_buffer(token_idx);
-        const auto*  packed_ptr   = reinterpret_cast<const int4*>(partial.get_base_ptr()) + packed_idx;
-        const int4   packed       = __lsu_ld_cache_hint(packed_ptr, 3, 3, 0, 0);
-        const auto*  packed_bf16  = reinterpret_cast<const __mt_bfloat164*>(&packed);
-        const float4 partial_lo4  = __bfloat1642float4(packed_bf16[0]);
-        const float4 partial_hi4  = __bfloat1642float4(packed_bf16[1]);
-        const auto&  partial_lo   = reinterpret_cast<const PrefillStage3Float4&>(partial_lo4);
-        const auto&  partial_hi   = reinterpret_cast<const PrefillStage3Float4&>(partial_hi4);
-        reduced_lo                = __musa_fma_f_bst4_svv(route_weight, partial_lo, reduced_lo);
-        reduced_hi                = __musa_fma_f_bst4_svv(route_weight, partial_hi, reduced_hi);
+        const auto   partial     = combine_token_buffer.get_rank_buffer(topk_idx).get_data_buffer(token_idx);
+        const auto*  packed_ptr  = reinterpret_cast<const int4*>(partial.get_base_ptr()) + packed_idx;
+        const int4   packed      = __lsu_ld_cache_hint(packed_ptr, 3, 3, 0, 0);
+        const auto*  packed_bf16 = reinterpret_cast<const __mt_bfloat164*>(&packed);
+        const float4 partial_lo4 = __bfloat1642float4(packed_bf16[0]);
+        const float4 partial_hi4 = __bfloat1642float4(packed_bf16[1]);
+        const auto&  partial_lo  = reinterpret_cast<const PrefillStage3Float4&>(partial_lo4);
+        const auto&  partial_hi  = reinterpret_cast<const PrefillStage3Float4&>(partial_hi4);
+        if constexpr (kPreweightRouting) {
+          reduced_lo = __musa_add_f_bst4_vv(partial_lo, reduced_lo);
+          reduced_hi = __musa_add_f_bst4_vv(partial_hi, reduced_hi);
+        } else {
+          const float route_weight = __ldg(topk_weights_ptr + topk_idx);
+          reduced_lo               = __musa_fma_f_bst4_svv(route_weight, partial_lo, reduced_lo);
+          reduced_hi               = __musa_fma_f_bst4_svv(route_weight, partial_hi, reduced_hi);
+        }
       }
 
       auto* packed_output_bf16 = reinterpret_cast<__mt_bfloat164*>(&packed_output);
@@ -95,6 +109,34 @@ __global__ __launch_bounds__(kNumThreads,
       __lsu_st_cache_hint(output_ptr, packed_output, 4, 2, 1, 1);
     }
   }
+}
+
+template <uint32_t kNumMaxTokensPerRank,
+          uint32_t kHidden,
+          uint32_t kIntermediateHidden,
+          uint32_t kNumExperts,
+          uint32_t kNumTopk,
+          uint32_t kNumMaxPoolTokens,
+          uint32_t kNumPaddedSFPoolTokens,
+          uint32_t kNumL1RingTokens,
+          uint32_t kNumMPs,
+          uint32_t kNumRanks,
+          uint32_t kNumThreads = 256>
+__global__ __launch_bounds__(kNumThreads,
+                             1) void mp31_prefill_stage3_impl(const layout::SymBuffer<kNumRanks> sym_buffer,
+                                                              uint32_t                           num_tokens,
+                                                              mutlass::bfloat16_t*               output) {
+  run_prefill_combine<kNumMaxTokensPerRank,
+                      kHidden,
+                      kIntermediateHidden,
+                      kNumExperts,
+                      kNumTopk,
+                      kNumMaxPoolTokens,
+                      kNumPaddedSFPoolTokens,
+                      kNumL1RingTokens,
+                      kNumMPs,
+                      kNumRanks,
+                      kNumThreads>(sym_buffer, num_tokens, output);
 }
 
 }  // namespace mega_moe::prefill

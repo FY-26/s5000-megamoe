@@ -30,16 +30,33 @@ struct PackedTokenSrcMetadata {
             (static_cast<uint64_t>(local_expert_idx) << kExpertShift) | kValidBit};
   }
 
+  // The fused preweighted path needs only the source address and the route weight.
+  // Token indices fit in 16 bits because the API limits tokens per rank to 65536.
+  __host__ __device__ static constexpr PackedTokenSrcMetadata pack_preweighted(uint32_t rank_idx,
+                                                                               uint32_t token_idx,
+                                                                               uint32_t topk_idx,
+                                                                               uint32_t weight_bits) {
+    return {static_cast<uint64_t>(token_idx) | (static_cast<uint64_t>(rank_idx) << 16) |
+            (static_cast<uint64_t>(topk_idx) << 24) | (static_cast<uint64_t>(weight_bits) << 32)};
+  }
+
+  template <bool kPreweighted = false>
   __host__ __device__ constexpr uint32_t rank_idx() const {
-    return static_cast<uint32_t>((value >> kRankShift) & 0xffu);
+    return static_cast<uint32_t>((value >> (kPreweighted ? 16 : kRankShift)) & 0xffu);
   }
 
+  template <bool kPreweighted = false>
   __host__ __device__ constexpr uint32_t token_idx() const {
-    return static_cast<uint32_t>(value);
+    return static_cast<uint32_t>(value) & (kPreweighted ? 0xffffu : 0xffffffffu);
   }
 
+  template <bool kPreweighted = false>
   __host__ __device__ constexpr uint32_t topk_idx() const {
-    return static_cast<uint32_t>((value >> kTopkShift) & 0xffu);
+    return static_cast<uint32_t>((value >> (kPreweighted ? 24 : kTopkShift)) & 0xffu);
+  }
+
+  __host__ __device__ constexpr uint32_t preweight_bits() const {
+    return static_cast<uint32_t>(value >> 32);
   }
 
   __host__ __device__ constexpr uint32_t local_expert_idx() const {
