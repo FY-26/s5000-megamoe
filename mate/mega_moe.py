@@ -18,6 +18,7 @@ from mate.jit.mega_moe_prefill import (
     PREFILL_STAGE3_NUM_THREADS,
     PrefillMegaMoEKernelConfig,
     _validate_stage1_profile_mode,
+    get_fused_prefill_module,
     get_prefill_stage1_module,
     get_prefill_stage2_module,
     get_prefill_stage3_module,
@@ -597,6 +598,8 @@ def _check_transformed_mega_moe_weights(
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
     l2_weights: Tuple[torch.Tensor, torch.Tensor],
     sym_buffer: MegaMoESymmBuffer,
+    *,
+    down_scale_group: int = 128,
 ) -> None:
     assert isinstance(l1_weights, tuple) and len(l1_weights) == 2
     assert isinstance(l2_weights, tuple) and len(l2_weights) == 2
@@ -638,7 +641,7 @@ def _check_transformed_mega_moe_weights(
         l2_scale,
         (
             num_experts_per_rank,
-            sym_buffer.hidden // 128,
+            sym_buffer.hidden // down_scale_group,
             sym_buffer.intermediate_hidden // 128,
         ),
     )
@@ -793,6 +796,77 @@ def fp8_fp8_mega_moe(
     )
 
 
+def fp8_fp8_mega_moe_single_kernel(
+    y: torch.Tensor,
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    sym_buffer: MegaMoESymmBuffer,
+    *,
+    timeline: Optional[torch.Tensor] = None,
+    compute_m: int = 256,
+    prefetch_next_tile: bool = False,
+    preweight_routing: bool = False,
+    specialize_num_tokens: bool = False,
+) -> None:
+    """Run routed FP8 SwiGLU MegaMoE in one MP31 launch.
+
+    Prepare the Down scales by duplicating their 128-column blocks into
+    64-column blocks with scale.repeat_interleave(2, dim=1).
+    An optional zeroed int32 vector records completed GateUp tiles, issued
+    Down tiles, and the GateUp completion count when the first Down issued.
+    Pass compute_m=32 or 64 to issue smaller GEMM tiles inside the M256
+    routing blocks. Larger expert blocks use consecutive compute tiles.
+    Pass prefetch_next_tile=True with compute_m=32 or 64 to overlap the next tile's
+    first K-block TME loads with the current tile's epilogue.
+    Pass preweight_routing=True to apply the route weight after SwiGLU,
+    using the FP8 activation scale consumed by Down. BF16 rounding moves
+    relative to the final weighted reduction.
+    Pass specialize_num_tokens=True to compile for the current token count
+    when running without a timeline. Reuse the same shapes to reuse JIT code.
+    The caller supplies a distinct symmetric buffer for concurrent calls.
+    """
+    if sym_buffer.activation != "swiglu":
+        raise ValueError("single-kernel MegaMoE supports SwiGLU")
+    assert y.dim() == 2 and y.is_contiguous() and y.dtype == torch.bfloat16
+    assert y.size(1) == sym_buffer.hidden and y.device == sym_buffer.buffer.device
+    num_tokens = y.size(0)
+    if num_tokens > sym_buffer.num_max_tokens_per_rank:
+        raise ValueError("output token count exceeds the symmetric buffer")
+    _check_transformed_mega_moe_weights(
+        l1_weights, l2_weights, sym_buffer, down_scale_group=64
+    )
+    if timeline is None:
+        timeline = torch.empty((0,), dtype=torch.int32, device=y.device)
+    assert timeline.shape in ((0,), (3,)) and timeline.dtype == torch.int32
+    assert timeline.device == y.device and timeline.is_contiguous()
+    config = _prefill_kernel_config(sym_buffer, True)
+    fixed_num_tokens = (
+        num_tokens if specialize_num_tokens and timeline.numel() == 0 else 0
+    )
+    name, module = get_fused_prefill_module(
+        config, compute_m, prefetch_next_tile, preweight_routing, fixed_num_tokens
+    )
+    module.get_function(name)(
+        sym_buffer.prefill_l1_acts,
+        sym_buffer.prefill_l1_acts_sf,
+        sym_buffer.prefill_l2_acts,
+        sym_buffer.prefill_l2_acts_sf,
+        l1_weights[0],
+        l1_weights[1],
+        sym_buffer.handle.buffer_ptrs_tensor,
+        sym_buffer.group.rank(),
+        num_tokens,
+        -1.0,
+        1.0,
+        -1.0,
+        l2_weights[0],
+        l2_weights[1],
+        y,
+        timeline,
+    )
+    sym_buffer.y = y
+
+
 def get_token_alignment_for_mega_moe() -> int:
     return 256
 
@@ -803,6 +877,7 @@ __all__ = [
     "PrefillSymmBuffer",
     "SymmBuffer",
     "fp8_fp8_mega_moe",
+    "fp8_fp8_mega_moe_single_kernel",
     "get_symm_buffer_for_mega_moe",
     "get_token_alignment_for_mega_moe",
     "transform_weights_for_mega_moe",
