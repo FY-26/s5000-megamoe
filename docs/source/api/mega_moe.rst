@@ -132,3 +132,24 @@ API
    Run the FP8 Mega MoE expert compute path and write the result to ``y``.
    Workloads of up to ``128`` tokens use the decode kernel; larger workloads
    run serial split-prefill Stage 1, Stage 2, and Stage 3.
+
+
+.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe_single_kernel(y, l1_weights, l2_weights, sym_buffer, *, timeline=None, compute_m=256, prefetch_next_tile=False, preweight_routing=False, specialize_num_tokens=False)
+
+   Run routed FP8 SwiGLU Mega MoE with one MP31 kernel per rank.
+   Prepare the FP8 activations, their scales, and the top-k routes in the
+   symmetric buffer before launching. Duplicate the prepared Down weight scales
+   with ``scale.repeat_interleave(2, dim=1)`` to use the same 64-column scale
+   layout across both GEMMs. Use a separate buffer for concurrent calls.
+   An optional zeroed three-element int32 tensor records the number of GateUp
+   tiles completed, the number of Down tiles issued, and the GateUp completion
+   count when the first Down tile was issued. Pass ``compute_m=32`` or
+   ``compute_m=64`` to use smaller compute tiles inside the 256-row routing blocks.
+   Pass ``preweight_routing=True`` to apply the route weight after SwiGLU
+   through the FP8 activations entering Down. This changes where the BF16 output
+   rounds relative to the route-weight multiplication.
+
+   With ``compute_m=32`` or ``compute_m=64``, pass ``prefetch_next_tile=True`` to overlap the next tile's
+   first K-block TME loads with the current epilogue. Both GEMMs need at least
+   three K blocks. Pass ``specialize_num_tokens=True`` to compile for the
+   current token count when running without timeline instrumentation.
