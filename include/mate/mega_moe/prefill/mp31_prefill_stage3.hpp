@@ -24,7 +24,8 @@ template <uint32_t kNumMaxTokensPerRank,
           uint32_t kNumThreads         = 256,
           uint32_t kHiddenTilesPerTask = 0,
           bool     kPreweightRouting   = false,
-          uint32_t kFixedNumTokens     = 0>
+          uint32_t kFixedNumTokens     = 0,
+          bool     kUseRouteMask       = false>
 __device__ __forceinline__ void run_prefill_combine(const layout::SymBuffer<kNumRanks>& sym_buffer,
                                                     uint32_t                            num_tokens,
                                                     mutlass::bfloat16_t*                output) {
@@ -58,12 +59,18 @@ __device__ __forceinline__ void run_prefill_combine(const layout::SymBuffer<kNum
 #if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
     __musa_loop_transparent_outermost();
 #endif
-    const uint32_t token_idx         = task / kTasksPerToken;
-    const uint32_t first_tile        = (task % kTasksPerToken) * kTilesPerTask;
-    const auto     topk_idx_data     = input_topk_idx_buffer.get_data_buffer(token_idx);
-    const auto     topk_weights_data = input_topk_weights_buffer.get_data_buffer(token_idx);
-    const auto*    topk_idx_ptr      = topk_idx_data.get_base_ptr<int64_t>();
-    const auto*    topk_weights_ptr  = topk_weights_data.get_base_ptr<float>();
+    const uint32_t token_idx           = task / kTasksPerToken;
+    const uint32_t first_tile          = (task % kTasksPerToken) * kTilesPerTask;
+    const auto     topk_idx_data       = input_topk_idx_buffer.get_data_buffer(token_idx);
+    const auto     topk_weights_data   = input_topk_weights_buffer.get_data_buffer(token_idx);
+    const auto*    topk_idx_ptr        = topk_idx_data.get_base_ptr<int64_t>();
+    const auto*    topk_weights_ptr    = topk_weights_data.get_base_ptr<float>();
+    constexpr bool kBroadcastRouteMask = kUseRouteMask && kNumTopk <= mutlass::NumThreadsPerWarp;
+    uint32_t       valid_routes        = 0;
+    if constexpr (kBroadcastRouteMask) {
+      const bool valid = lane_idx < kNumTopk && __ldg(topk_idx_ptr + lane_idx) >= 0;
+      valid_routes     = __ballot_sync(0xffffffffu, valid);
+    }
 
     for (uint32_t tile = 0; tile < kTilesPerTask; ++tile) {
       const uint32_t packed_idx = (first_tile + tile) * mutlass::NumThreadsPerWarp + lane_idx;
@@ -79,8 +86,9 @@ __device__ __forceinline__ void run_prefill_combine(const layout::SymBuffer<kNum
       PrefillStage3Float4 reduced_hi    = {};
 #pragma unroll
       for (uint32_t topk_idx = 0; topk_idx < kNumTopk; ++topk_idx) {
-        const int64_t expert_idx = __ldg(topk_idx_ptr + topk_idx);
-        if (expert_idx < 0) {
+        const bool valid =
+            kBroadcastRouteMask ? (valid_routes & (1u << topk_idx)) != 0 : __ldg(topk_idx_ptr + topk_idx) >= 0;
+        if (!valid) {
           continue;
         }
         const auto   partial     = combine_token_buffer.get_rank_buffer(topk_idx).get_data_buffer(token_idx);
