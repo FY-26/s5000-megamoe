@@ -183,7 +183,8 @@ template <class EngineAccum,
           class EngineScaleA_,
           class LayoutScaleA_,
           class EngineScaleB_,
-          class LayoutScaleB_>
+          class LayoutScaleB_,
+          bool kUseBurst4 = false>
 struct ScalingAccumulationIterative {
   using TensorAccum        = mute::Tensor<EngineAccum, LayoutAccum>;
   using TensorScaleA       = mute::Tensor<EngineScaleA_, LayoutScaleA_>;
@@ -234,6 +235,46 @@ struct ScalingAccumulationIterative {
     }
   }
 
+  template <class ScaleLayout>
+  MUTLASS_HOST_DEVICE static constexpr bool uniform_within_burst4() {
+    constexpr ScaleLayout layout{};
+    for (int i = 0; i < mute::size(layout); ++i) {
+      if (layout(i) != layout(i & ~3)) return false;
+    }
+    return true;
+  }
+
+  template <class ScaleA, class ScaleB>
+  MUTLASS_DEVICE void scale_product(const ScaleA &a, const ScaleB &b) {
+#if __has_builtin(__musa_mul_f_bst4_sv)
+    if constexpr (kUseBurst4) {
+      using Burst4  = float __attribute__((ext_vector_type(4)));
+      using LayoutA = typename ScaleA::layout_type;
+      using LayoutB = typename ScaleB::layout_type;
+      static_assert(mute::size(LayoutAccum{}) % 4 == 0);
+      constexpr bool kUniform = uniform_within_burst4<LayoutA>() && uniform_within_burst4<LayoutB>();
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < size(accum_); i += 4) {
+        const Burst4 values = {accum_(i), accum_(i + 1), accum_(i + 2), accum_(i + 3)};
+        Burst4       scaled;
+        if constexpr (kUniform) {
+          scaled = __musa_mul_f_bst4_sv(a(i) * b(i), values);
+        } else {
+          const Burst4 factors = {a(i) * b(i), a(i + 1) * b(i + 1), a(i + 2) * b(i + 2), a(i + 3) * b(i + 3)};
+          scaled               = __musa_mul_f_bst4_vv(values, factors);
+        }
+        accum_(i)     = scaled[0];
+        accum_(i + 1) = scaled[1];
+        accum_(i + 2) = scaled[2];
+        accum_(i + 3) = scaled[3];
+      }
+      return;
+    }
+#endif
+    MUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size(accum_); ++i) accum_(i) *= a(i) * b(i);
+  }
+
   template <class EngineScaleA, class LayoutScaleA, class EngineScaleB, class LayoutScaleB>
   MUTLASS_DEVICE void scale_core(const mute::Tensor<EngineScaleA, LayoutScaleA> &scaleA,
                                  const mute::Tensor<EngineScaleB, LayoutScaleB> &scaleB) {
@@ -253,10 +294,7 @@ struct ScalingAccumulationIterative {
     static_assert(mute::size(LayoutAccum{}) == mute::size(LayoutScaleB{}),
                   "Accumulator and scaleB must have the same number of logical elements.");
 
-    MUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < size(accum_); ++i) {
-      accum_(i) *= scaleA(i) * scaleB(i);
-    }
+    scale_product(scaleA, scaleB);
   }
 
   MUTLASS_DEVICE
@@ -279,12 +317,7 @@ struct ScalingAccumulationIterative {
 
   MUTLASS_DEVICE
   void div_coreAB() {
-    // warpsquad_wait();
-    MUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < size(accum_); ++i) {
-      accum_(i) *= iterative_scaleA(i) * iterative_scaleB(i);
-      // accum_(i) *= iterative_scaleB(i);
-    }
+    scale_product(iterative_scaleA, iterative_scaleB);
   }
 
  public:

@@ -19,41 +19,64 @@ python -m pip install --no-build-isolation -e .
 
 ## 调用
 
+先通过 `transform_weights_for_mega_moe` 准备 `l1_weights` 和 `l2_weights`。在加载权重时重排 FP8 数据，保持原张量形状供接口校验。
+
 ```python
+import torch
 from mate import deep_gemm
 
-# l1_weights 和 l2_weights 是 transform_weights_for_mega_moe 的结果。
-# sym_buffer 内已填好 FP8 输入、scale、Top-K 索引和路由权重。
-down_weight, down_scale = l2_weights
-down_scale_64col = down_scale.repeat_interleave(2, dim=1).contiguous()
+def pack_tiles(weight, *, k_major):
+    experts, n, k = weight.shape
+    tiles = weight.view(torch.uint8).view(experts, n // 256, 256, k // 128, 128)
+    axes = (0, 3, 1, 2, 4) if k_major else (0, 1, 3, 2, 4)
+    return tiles.permute(axes).contiguous().view_as(weight).view(weight.dtype)
 
+def prepare_decode(l1_weights, l2_weights):
+    return tuple((pack_tiles(w, k_major=True), s) for w, s in (l1_weights, l2_weights))
+
+def prepare_prefill(l1_weights, l2_weights):
+    gate, gate_scales = l1_weights
+    down, down_scales = l2_weights
+    return (
+        (pack_tiles(gate, k_major=False), gate_scales),
+        (pack_tiles(down, k_major=False), down_scales.repeat_interleave(2, dim=1)),
+    )
+```
+
+在加载权重时调用 `prepare_decode` 或 `prepare_prefill`，保存返回的两组权重。每次执行前把 FP8 输入、量化 scale、Top‑K 索引和路由权重写入 `sym_buffer`。输出 `y` 为 BF16，每行对应一个源 token。
+
+```python
+# M32 decode，每卡 1–128 个 token
+deep_gemm.fp8_fp8_mega_moe_single_decode(y, decode_l1, decode_l2, sym_buffer)
+
+# M64 prefill，每卡 196 或 256 个 token 的实测配置
+variant, stages = {
+    196: ("m64_tme_packed_weights_three_stages", 3),
+    256: ("m64_tme_packed_stream_weights", 2),
+}[y.size(0)]
 deep_gemm.fp8_fp8_mega_moe_single_kernel(
     y,
-    l1_weights,
-    (down_weight, down_scale_64col),
+    prefill_l1,
+    prefill_l2,
     sym_buffer,
-    compute_m=32,
+    compute_m=64,
+    compact_dispatch=True,
+    compact_variant=variant,
+    pipeline_stages=stages,
     preweight_routing=True,
-    prefetch_next_tile=False,
 )
 ```
 
-`compute_m` 支持 32、64、256。EP8 每卡 128 token、每专家 32 行时，以上配置在本次测试中最快。启用 `preweight_routing` 会将路由权重折进 SwiGLU 后给 Down 使用的 FP8 scale，改变 BF16 舍入的位置。接口和缓冲区说明见 [MegaMoE API](docs/source/api/mega_moe.rst)。
+M64 路径将路由权重折进 SwiGLU 后供 Down 使用的 FP8 scale，改变 BF16 舍入的位置。接口和缓冲区说明见 [MegaMoE API](docs/source/api/mega_moe.rst)。
 
 ## S5000 EP8 测试
 
-GLM-5.3 路由专家形状，H=6144、I=2048、256 专家、Top‑8。每卡 128 token、命中 32 个本地专家、每专家 32 行。计时从 FP8 输入和路由就绪开始，覆盖 dispatch 到 combine 的 GPU 流程。每个样本取八卡最长 GPU 时间，三轮平衡顺序对照，每种路径 336 个样本。
+在 8 张 S5000 上测试 GLM‑5.3 的 17 个 MoE 层。权重来自模型 checkpoint，H=6144、I=2048、256 专家、Top‑8。每层取八卡中最长的 GPU 时长后合计 17 层，计时覆盖 BF16 输入量化、跨卡派发、专家计算和合并。
 
-| 路径 | P50 | P95 |
-|---|---:|---:|
-| 单 kernel，M64，开启跨 tile 预取 | 1.445 ms | 1.520 ms |
-| 单 kernel，M32，开启跨 tile 预取 | 1.403 ms | 1.471 ms |
-| 单 kernel，M32，关闭跨 tile 预取 | **1.392 ms** | **1.460 ms** |
-| MATE 两阶段 decode | 1.180 ms | 1.245 ms |
+| 每卡 Batch | 每专家有效行 | 单 kernel P50 / P95 | MATE P50 / P95 | P50 降幅 |
+|---:|---:|---:|---:|---:|
+| 128 | 32 | 17.600 / 17.709 ms | 17.664 / 17.787 ms | 0.36% |
+| 196 | 49 | 19.936 / 20.166 ms | 27.814 / 28.056 ms | 28.3% |
+| 256 | 64 | 19.865 / 20.229 ms | 28.768 / 29.351 ms | 30.9% |
 
-三条单 kernel 路径均在 SwiGLU 后加权。与 M64 相比，最快的 M32 单 kernel 降低了约 53 µs（3.7%）的 P50。均匀路由、带掩码和有符号权重、专家负载倾斜、热点专家四组测试中，相对相同加权方式的 M64 单 kernel 的相对 L2 误差为 0。
-
-```bash
-MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-  python benchmarks/bench_s5000_megamoe.py --samples 56 --rounds 3
-```
+Batch 128 对照 MATE 两阶段 decode，每个后端采样 20 次，细小差距随执行顺序变化。Batch 196 和 256 对照 MATE 三阶段 prefill，每个后端各采样 40 次。每档的两个后端分别通过 51 项独立 FP32 校验。

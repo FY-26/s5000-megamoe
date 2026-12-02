@@ -23,6 +23,7 @@
 #include "mate/mega_moe/mega_moe_sym_buffer.hpp"
 #include "mate/mega_moe/mega_moe_unified_layout.hpp"
 #include "mate/mega_moe/mp31_activation.hpp"
+#include "mate/mega_moe/prefill/mp31_gateup_epilogue.hpp"
 #include "mate/mega_moe/prefill/mp31_prefill_stage2.hpp"
 #include "mate/mega_moe/prefill/mp31_prefill_stage3.hpp"
 #include "mate/mega_moe/stage1_scheduler.hpp"
@@ -34,6 +35,8 @@ struct PrefillFusedArgs {
   const float*         l2_weights_sf;
   mutlass::bfloat16_t* output;
   uint32_t*            timeline;
+  uint64_t*            epilogue_trace;
+  uint32_t             dispatch_options;
 };
 
 // Transpose eight lanes x eight FP8 bytes. Each lane then owns eight
@@ -104,6 +107,103 @@ class PrefillStage1TmePipeline {
   Pipeline pipeline_;
 };
 
+template <typename TiledMma,
+          uint32_t kComputeM,
+          uint32_t kBlockN,
+          bool     kPreweightRouting,
+          typename Workspace,
+          typename CombineBuffer,
+          typename SymBuffer>
+__device__ __forceinline__ void store_down_tile(const uint32_t       tid,
+                                                const uint32_t       pool_block_idx,
+                                                const uint32_t       n_block_idx,
+                                                const uint32_t       m_offset,
+                                                const uint32_t       valid_m,
+                                                const uint64_t*      payload,
+                                                const Workspace&     workspace,
+                                                const CombineBuffer& combine_token_buffer,
+                                                const SymBuffer&     sym_buffer) {
+  using namespace mute;
+  using ElementD                 = mutlass::bfloat16_t;
+  constexpr int kNumMmaThreads   = int(size(TiledMma{}));
+  constexpr int kAccumPerThread  = kComputeM * kBlockN / kNumMmaThreads;
+  auto          cD               = make_identity_tensor(make_shape(Int<kComputeM>{}, Int<kBlockN>{}));
+  auto          tCcD             = TiledMma{}.get_thread_slice(tid).partition_C(cD);
+  constexpr int kAccumColsPerRow = 16;
+  constexpr int kAccumRowGroups  = kAccumPerThread / kAccumColsPerRow;
+  constexpr int kAccumColStride  = 8;
+  static_assert(sizeof(ElementD) == 2, "Stage 2 2D store expects 16-bit output");
+  MUTLASS_PRAGMA_NO_UNROLL
+  for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
+    const int      first_i     = row_group * kAccumColsPerRow;
+    const auto     first_coord = tCcD(first_i);
+    const uint32_t row         = static_cast<uint32_t>(get<0>(first_coord));
+    if (row >= valid_m) {
+      continue;
+    }
+    const uint32_t pool_token_idx = pool_block_idx * kBlockM + m_offset + row;
+    const auto     metadata       = *workspace.get_token_src_metadata_ptr(pool_token_idx);
+    const auto     destination = combine_token_buffer.get_rank_buffer(metadata.template topk_idx<kPreweightRouting>())
+                                 .get_data_buffer(metadata.template token_idx<kPreweightRouting>());
+    auto* destination_ptr = sym_buffer.map(destination.template get_base_ptr<ElementD>() + n_block_idx * kBlockN,
+                                           metadata.template rank_idx<kPreweightRouting>());
+    // The MP31 CLayout is first_col + col_group * 8. One B512 2D
+    // store covers all 16 accumulator columns in the row group.
+    constexpr int kStoreCols = 16;
+    static_assert(kAccumColsPerRow % kStoreCols == 0);
+    const uint32_t first_col = static_cast<uint32_t>(get<1>(first_coord));
+    MUTE_UNROLL
+    for (int store_group = 0; store_group < kAccumColsPerRow / kStoreCols; ++store_group) {
+      PrefillStage2LsuStoreFragment store_fragment;
+      MUTE_UNROLL
+      for (int c = 0; c < kStoreCols; c += 4) {
+        const int      i    = first_i + store_group * kStoreCols + c;
+        const uint64_t bf16 = payload[(i / 4) * kNumMmaThreads + tid];
+        MUTE_UNROLL
+        for (int lane = 0; lane < 4; ++lane) {
+          store_fragment[c + lane] = static_cast<uint16_t>(bf16 >> (lane * 16));
+        }
+      }
+      prefill_stage2_lsu_store_2d_i32_i16(
+          store_fragment,
+          reinterpret_cast<uint16_t*>(destination_ptr + first_col + store_group * kStoreCols * kAccumColStride),
+          sizeof(ElementD),
+          kStoreCols,
+          kAccumColStride * sizeof(ElementD));
+    }
+  }
+}
+
+template <uint32_t kBlockN,
+          uint32_t kStoreWarps,
+          bool     kPreweightRouting,
+          typename Workspace,
+          typename CombineBuffer,
+          typename SymBuffer>
+__device__ __forceinline__ void store_down_tile_vector(const GateUpEpilogueTile& tile,
+                                                       uint32_t                  tid,
+                                                       const uint64_t*           payload,
+                                                       const Workspace&          workspace,
+                                                       const CombineBuffer&      combine_token_buffer,
+                                                       const SymBuffer&          sym_buffer) {
+  using BF16 = mutlass::bfloat16_t;
+  static_assert(kBlockN == 256);
+  constexpr uint32_t kLanes          = mutlass::NumThreadsPerWarp;
+  constexpr uint32_t kVectorElements = sizeof(uint4) / sizeof(BF16);
+  const uint32_t     col             = (tid % kLanes) * kVectorElements;
+  const auto*        row_major       = reinterpret_cast<const BF16*>(payload);
+  for (uint32_t row = tid / kLanes; row < tile.valid_rows; row += kStoreWarps) {
+    const uint32_t pool_row = tile.pool_block * kBlockM + tile.row_offset + row;
+    const auto     meta     = *workspace.get_token_src_metadata_ptr(pool_row);
+    const auto     dst      = combine_token_buffer.get_rank_buffer(meta.template topk_idx<kPreweightRouting>())
+                         .get_data_buffer(meta.template token_idx<kPreweightRouting>());
+    const uint32_t swizzled_col = col ^ ((row & 7u) * kVectorElements);
+    const auto*    source       = reinterpret_cast<const uint4*>(row_major + row * kBlockN + swizzled_col);
+    auto*          target = reinterpret_cast<uint4*>(dst.template get_base_ptr<BF16>() + tile.n_block * kBlockN + col);
+    *sym_buffer.map(target, meta.template rank_idx<kPreweightRouting>()) = *source;
+  }
+}
+
 template <uint32_t kNumMaxTokensPerRank,
           uint32_t kHidden,
           uint32_t kIntermediateHidden,
@@ -116,21 +216,27 @@ template <uint32_t kNumMaxTokensPerRank,
           uint32_t kNumRanks,
           bool     kUseSitu,
           bool     kUseSituLinear,
-          bool     kDispatchOnly       = false,
-          bool     kComputeOnly        = false,
-          uint32_t kNumOwnerCtas       = 4,
-          bool     kFuseDownAndCombine = false,
-          uint32_t kComputeM           = kBlockM,
-          bool     kPrefetchNextTile   = false,
-          bool     kPreweightRouting   = false,
-          uint32_t kFixedNumTokens     = 0,
-          uint32_t kNumStages          = 2,
-          uint32_t kNumMmaWarpSquads   = kComputeM < kBlockM ? 2 : 4,
-          uint32_t kNumExpertsPerRank  = kNumExperts / kNumRanks,
-          uint32_t kL1ShapeN           = kIntermediateHidden * 2,
-          uint32_t kL1ShapeK           = kHidden,
-          uint32_t kNumLoadWarpSquads  = 1,
-          uint32_t kNumThreads         = (kNumLoadWarpSquads + kNumMmaWarpSquads) * mutlass::NumThreadsPerWarpSquad>
+          bool     kDispatchOnly              = false,
+          bool     kComputeOnly               = false,
+          uint32_t kNumOwnerCtas              = 4,
+          bool     kFuseDownAndCombine        = false,
+          uint32_t kComputeM                  = kBlockM,
+          bool     kPrefetchNextTile          = false,
+          bool     kPreweightRouting          = false,
+          uint32_t kFixedNumTokens            = 0,
+          uint32_t kSplitGateUpMode           = 0,
+          uint32_t kNumStages                 = 2,
+          bool     kTrimUnusedDispatchScratch = false,
+          uint32_t kNumMmaWarpSquads          = kComputeM < kBlockM ? 2 : 4,
+          uint32_t kNumExpertsPerRank         = kNumExperts / kNumRanks,
+          uint32_t kL1ShapeN                  = kIntermediateHidden * 2,
+          uint32_t kL1ShapeK                  = kHidden,
+          uint32_t kNumLoadWarpSquads         = 1,
+          uint32_t kNumThreads                = (kNumLoadWarpSquads +
+                                  kNumMmaWarpSquads *
+                                      (kSplitGateUpMode != 0 && kSplitGateUpMode != 21 && kSplitGateUpMode != 22 ? 2
+                                                                                                                                : 1)) *
+                                 mutlass::NumThreadsPerWarpSquad>
 __global__ __launch_bounds__(kNumThreads,
                              1) void mp31_prefill_stage1_impl(const uint32_t                     runtime_num_tokens,
                                                               const layout::SymBuffer<kNumRanks> sym_buffer,
@@ -149,13 +255,64 @@ __global__ __launch_bounds__(kNumThreads,
                                                               const MUtensorDescriptor tensor_map_l2_weights) {
   using namespace mute;
 
+  constexpr bool kWideInlineEpilogue = kSplitGateUpMode == 21 || kSplitGateUpMode == 22;
+  constexpr bool kWideTuning         = kSplitGateUpMode >= 21;
+  constexpr bool kOctetScales        = kSplitGateUpMode >= 28;
+  constexpr bool kDispatchTme        = kSplitGateUpMode == 30 || kSplitGateUpMode >= 34;
+  constexpr bool kCombineRouteMask   = kSplitGateUpMode == 35 || kSplitGateUpMode == 36;
+  constexpr bool kSingleMailbox      = kSplitGateUpMode == 37 || kSplitGateUpMode == 40 || kSplitGateUpMode == 43 ||
+                                  kSplitGateUpMode == 44 || kSplitGateUpMode == 46 || kSplitGateUpMode == 50;
+  constexpr uint32_t kEpilogueMailboxSlots     = kSingleMailbox ? 1 : kGateUpMailboxSlots;
+  constexpr bool     kDispatchTmeStore         = kSplitGateUpMode == 41 || kSplitGateUpMode == 43;
+  constexpr bool     kDownReleaseJoinsEpilogue = kSplitGateUpMode == 42 || kSplitGateUpMode == 44;
+  constexpr bool     kConstLocalPrefix         = kSplitGateUpMode >= 45;
+  constexpr bool     kPackedWeights =
+      (kSplitGateUpMode >= 47 && kSplitGateUpMode <= 50) || kSplitGateUpMode == 53 || kSplitGateUpMode == 54;
+  constexpr bool     kCacheActivations      = kSplitGateUpMode == 48 || kSplitGateUpMode == 51;
+  constexpr bool     kWeightNoPrefetch      = kSplitGateUpMode == 49;
+  constexpr bool     kWeightCacheOnce       = kSplitGateUpMode == 52 || kSplitGateUpMode == 53;
+  constexpr bool     kAsyncTileDescriptor   = kSplitGateUpMode == 31 || kSplitGateUpMode == 33;
+  constexpr bool     kBurstScale            = kSplitGateUpMode >= 32 && kSplitGateUpMode <= 35;
+  constexpr bool     kEarlyWorkspaceCleanup = kSplitGateUpMode == 25 || kSplitGateUpMode == 27 || kOctetScales;
+  constexpr bool     kVectorDownStore       = kSplitGateUpMode == 26 || kSplitGateUpMode == 27 || kOctetScales;
+  constexpr uint32_t kCombineTilesPerTask   = kSplitGateUpMode >= 29 ? 6 : 4;
+  constexpr bool     kSplitGateUpEpilogue   = kSplitGateUpMode != 0 && !kWideInlineEpilogue;
+  constexpr bool     kTraceSplitGateUp      = kSplitGateUpMode == 2;
+  constexpr bool     kDispatchExperiment    = kSplitGateUpMode >= 3;
+  constexpr bool     kPreferGateUp         = kSplitGateUpMode == 10 || kSplitGateUpMode == 12 || kSplitGateUpMode == 54;
+  constexpr bool     kCacheDownActivations = kSplitGateUpMode == 11 || kSplitGateUpMode == 13;
+  constexpr bool     kShortDispatch        = kSplitGateUpMode >= 8;
+  constexpr bool     kSplitDownEpilogue    = kSplitGateUpMode == 5 || kSplitGateUpMode == 7 || kShortDispatch;
+  constexpr bool     kCompactDispatch      = kSplitGateUpMode >= 14;
+  constexpr bool     kRegisterSwiGLU       = kSplitGateUpMode == 18;
+  constexpr bool     kCompactDispatchSetup = kSplitGateUpMode == 19 || kSplitGateUpMode == 20 || kWideTuning;
+  constexpr bool     kTracePhases          = kSplitGateUpMode == 6 || kSplitGateUpMode == 7 || kSplitGateUpMode == 9 ||
+                                kSplitGateUpMode == 12 || kSplitGateUpMode == 13 || kSplitGateUpMode == 15;
+  constexpr bool     kTraceDispatch       = kSplitGateUpMode == 4 || kTracePhases;
+  constexpr uint32_t kDispatchTraceWords  = kTracePhases ? 16 : 8;
+  constexpr uint32_t kCompactReservations = 1;
+  constexpr uint32_t kLocalExpertPrefix   = 2;
+  const bool         compact_reservations =
+      kCompactDispatch || (kDispatchExperiment && (fused.dispatch_options & kCompactReservations));
+  const bool local_expert_prefix =
+      kConstLocalPrefix || (kDispatchExperiment && (fused.dispatch_options & kLocalExpertPrefix));
+  uint64_t* dispatch_trace = nullptr;
+  if constexpr (kTraceDispatch) {
+    dispatch_trace = fused.epilogue_trace + blockIdx.x * kDispatchTraceWords;
+    if (threadIdx.x == 0) gateup_epilogue_trace_stamp(dispatch_trace, 0);
+  }
+  static_assert(!kSplitGateUpEpilogue ||
+                (kFuseDownAndCombine && (kComputeM == 32 || (kComputeM == 64 && kWideTuning)) && !kPrefetchNextTile &&
+                 !kUseSitu));
   static_assert(kBlockM == 256 && kBlockK == 128);
   static_assert(!kFuseDownAndCombine || (!kDispatchOnly && !kComputeOnly));
   static_assert(!kPreweightRouting || (kFuseDownAndCombine && kNumMaxTokensPerRank <= 65536));
   static_assert(kFixedNumTokens <= kNumMaxTokensPerRank);
   static_assert(kFixedNumTokens == 0 || (kFuseDownAndCombine && !kUseSitu));
   const uint32_t num_tokens = kFixedNumTokens == 0 ? runtime_num_tokens : kFixedNumTokens;
-  static_assert(kNumStages == 2, "Prefill Stage 1 uses a 2-stage A/B pipeline");
+  static_assert(kNumStages == 2 || (kSplitGateUpEpilogue && !kPrefetchNextTile && kNumStages >= 2 &&
+                                    kNumStages <= (kComputeM == 64 ? 3 : 4)));
+  static_assert(!kTrimUnusedDispatchScratch || kSplitGateUpEpilogue || kWideInlineEpilogue);
   static_assert(kComputeM == kBlockM || (kFuseDownAndCombine && (kComputeM == 32 || kComputeM == 64)));
   static_assert(kNumMmaWarpSquads == (kComputeM < kBlockM ? 2 : 4));
   static_assert(!kPrefetchNextTile || (kFuseDownAndCombine && kComputeM < kBlockM));
@@ -240,7 +397,7 @@ __global__ __launch_bounds__(kNumThreads,
   constexpr int kNumEffectiveLoadWarpSquads = kNumLoadWarpSquads;
   constexpr int kTotalWarpSquads            = kNumEffectiveLoadWarpSquads + kNumMmaWarpSquads;
   constexpr int kNumDispatchWarps           = 3;
-  constexpr int kNumDispatchSetupWarps      = 8;
+  constexpr int kNumDispatchSetupWarps      = kCompactDispatchSetup ? 4 : 8;
 
   using PipelineAB        = PrefillStage1TmePipeline<kNumStages>;
   using PipelineABState   = typename PipelineAB::PipelineState;
@@ -262,8 +419,11 @@ __global__ __launch_bounds__(kNumThreads,
     uint8_t                      DispatchSetup[2];
     uint8_t                      DispatchReady[1];
   };
-  static_assert(sizeof(BarrierStorage) + ConsumerBarrier::ReservedAsyncBarrierCount <=
-                    ConsumerBarrier::HardwareMaxNumAsyncTransactionBarriers,
+  constexpr uint32_t kEpilogueFullBarrierBase = sizeof(BarrierStorage) + ConsumerBarrier::ReservedAsyncBarrierCount;
+  constexpr uint32_t kEpilogueFreeBarrierBase = kEpilogueFullBarrierBase + kEpilogueMailboxSlots;
+  constexpr uint32_t kEpilogueSyncBarrierBase = kEpilogueFreeBarrierBase + kEpilogueMailboxSlots;
+  constexpr uint32_t kNumBarriers = kSplitGateUpEpilogue ? kEpilogueSyncBarrierBase + 2 : kEpilogueFullBarrierBase;
+  static_assert(kNumBarriers <= ConsumerBarrier::HardwareMaxNumAsyncTransactionBarriers,
                 "Stage 1 async barrier storage exceeds hardware capacity");
 
   struct SharedStorage {
@@ -283,9 +443,21 @@ __global__ __launch_bounds__(kNumThreads,
   __shared__ uint32_t                      consumer_sync_count;
   __shared__ uint32_t                      consumer_sync_phase;
   __shared__ uint32_t                      smem_l1_tile_desc[stage1_sched::L1TileDesc::kNumWords];
-  auto&                                    shared          = *reinterpret_cast<SharedStorage*>(smem_buffer);
-  auto*                                    barrier_storage = reinterpret_cast<BarrierStorage*>(0);
-  mutlass::arch::allocate_async_barriers(sizeof(BarrierStorage) + ConsumerBarrier::ReservedAsyncBarrierCount);
+  __shared__ GateUpEpilogueTile            epilogue_tiles[kEpilogueMailboxSlots];
+  // The metadata and split epilogue mailbox only need 256-byte alignment.
+  // Keep the legacy layout for the existing compiled variants.
+  constexpr uint32_t kScratchAlignment      = kWideTuning ? 256u : 4096u;
+  constexpr uint32_t kDispatchScratchOffset = math::constexpr_align<uint32_t>(sizeof(SharedStorage), kScratchAlignment);
+  constexpr uint32_t kDispatchCountScratch =
+      math::constexpr_align<uint32_t>(2 * kNumExperts * sizeof(uint32_t), kScratchAlignment);
+  constexpr uint32_t kDispatchTokenStride = math::constexpr_align<uint32_t>(kHidden, 4096u);
+  constexpr uint32_t kEpilogueSlotWords   = kComputeM * kBlockN / 4;
+  auto*              epilogue_payload =
+      reinterpret_cast<uint64_t*>(smem_buffer + kDispatchScratchOffset + kDispatchCountScratch +
+                                  (kTrimUnusedDispatchScratch ? 0 : kNumDispatchWarps * kDispatchTokenStride));
+  auto& shared          = *reinterpret_cast<SharedStorage*>(smem_buffer);
+  auto* barrier_storage = reinterpret_cast<BarrierStorage*>(0);
+  mutlass::arch::allocate_async_barriers(kNumBarriers);
 
   const auto buffer_layout        = unified::BufferLayout(sym_buffer.get_base_ptr(),
                                                    kNumRanks,
@@ -337,8 +509,13 @@ __global__ __launch_bounds__(kNumThreads,
     consumer_sync_phase = 0;
     ConsumerBarrier::init(consumer_barrier_base, kNumMmaWarps, 0);
     ConsumerBarrier::init(consumer_barrier_base + 1, kNumMmaWarps, 0);
-    ConsumerBarrier::init(tile_desc_barrier_base, 1 + kNumMmaWarps, 0);
-    ConsumerBarrier::init(tile_desc_barrier_base + 1, 1 + kNumMmaWarps, 0);
+    if constexpr (kAsyncTileDescriptor) {
+      ConsumerBarrier::init(tile_desc_barrier_base, 1, 0);
+      ConsumerBarrier::init(tile_desc_barrier_base + 1, kNumMmaWarps, 0);
+    } else {
+      ConsumerBarrier::init(tile_desc_barrier_base, 1 + kNumMmaWarps, 0);
+      ConsumerBarrier::init(tile_desc_barrier_base + 1, 1 + kNumMmaWarps, 0);
+    }
     const uint32_t dispatch_barrier_base =
         static_cast<uint32_t>(reinterpret_cast<uint64_t>(&barrier_storage->Dispatch)) +
         ConsumerBarrier::ReservedAsyncBarrierCount;
@@ -359,6 +536,14 @@ __global__ __launch_bounds__(kNumThreads,
         static_cast<uint32_t>(reinterpret_cast<uint64_t>(&barrier_storage->DispatchReady)) +
         ConsumerBarrier::ReservedAsyncBarrierCount;
     ConsumerBarrier::init(dispatch_ready_barrier, kNumDispatchWarps, 0);
+    if constexpr (kSplitGateUpEpilogue) {
+      for (uint32_t slot = 0; slot < kEpilogueMailboxSlots; ++slot) {
+        ConsumerBarrier::init(kEpilogueFullBarrierBase + slot, kNumMmaWarps, 0);
+        ConsumerBarrier::init(kEpilogueFreeBarrierBase + slot, kNumMmaWarps, 0);
+      }
+      ConsumerBarrier::init(kEpilogueSyncBarrierBase, kNumMmaWarps, 0);
+      ConsumerBarrier::init(kEpilogueSyncBarrierBase + 1, kNumMmaWarps, 0);
+    }
   }
   __syncthreads();
 
@@ -376,20 +561,12 @@ __global__ __launch_bounds__(kNumThreads,
   const bool         is_dispatch_setup_warp   = warp_idx < int(kNumDispatchSetupWarps);
   if constexpr (!kComputeOnly) {
     if (is_dispatch_setup_warp) {
-      const uint32_t     thread_idx        = threadIdx.x;
-      const uint32_t     lane_idx          = mutlass::canonical_lane_idx();
-      const uint32_t     mp_idx            = blockIdx.x;
-      const uint32_t     dispatch_warp_idx = warp_idx;
-      constexpr uint32_t kDispatchScratchOffset =
-          math::constexpr_align<uint32_t>(static_cast<uint32_t>(sizeof(SharedStorage)), 4096u);
-      constexpr uint32_t kDispatchCountScratch =
-          math::constexpr_align<uint32_t>(2 * kNumExperts * sizeof(uint32_t), 4096u);
-      auto*              smem_expert_count    = reinterpret_cast<uint32_t*>(smem_buffer + kDispatchScratchOffset);
-      auto*              smem_rank_prefix     = smem_expert_count + kNumExperts;
-      constexpr uint32_t kDispatchTokenStride = math::constexpr_align<uint32_t>(kHidden, 4096u);
-      auto*              smem_token_pull =
-          reinterpret_cast<int4*>(smem_buffer + kDispatchScratchOffset + kDispatchCountScratch +
-                                  (is_dispatch_warp ? dispatch_warp_idx : 0) * kDispatchTokenStride);
+      const uint32_t thread_idx        = threadIdx.x;
+      const uint32_t lane_idx          = mutlass::canonical_lane_idx();
+      const uint32_t mp_idx            = blockIdx.x;
+      const uint32_t dispatch_warp_idx = warp_idx;
+      auto*          smem_expert_count = reinterpret_cast<uint32_t*>(smem_buffer + kDispatchScratchOffset);
+      auto*          smem_rank_prefix  = smem_expert_count + kNumExperts;
 
       uint32_t       dispatch_barrier_call_idx = 0;
       const uint32_t dispatch_barrier_base =
@@ -451,15 +628,22 @@ __global__ __launch_bounds__(kNumThreads,
       dispatch_setup_sync();
 
       for (uint32_t expert_idx = thread_idx; expert_idx < kNumExperts; expert_idx += kNumDispatchSetupThreads) {
-        const uint64_t send_value     = (1ull << 32) | static_cast<uint64_t>(smem_expert_count[expert_idx]);
-        smem_expert_count[expert_idx] = static_cast<uint32_t>(atomic_add_global_u64(
-            reinterpret_cast<unsigned long long*>(workspace.get_expert_send_count_ptr(expert_idx)), send_value));
+        const uint32_t count = smem_expert_count[expert_idx];
+        if (!compact_reservations || count != 0) {
+          const uint64_t send_value     = (1ull << 32) | count;
+          smem_expert_count[expert_idx] = static_cast<uint32_t>(atomic_add_global_u64(
+              reinterpret_cast<unsigned long long*>(workspace.get_expert_send_count_ptr(expert_idx)), send_value));
+        }
       }
+      if constexpr (kShortDispatch) __threadfence_block();
       dispatch_setup_sync();
 
-      __threadfence_system_noflush();
-      grid_sync<kNumMPs, 0>(workspace, mp_idx, thread_idx, dispatch_setup_sync);
-
+      if constexpr (!kShortDispatch) {
+        __threadfence_system_noflush();
+        grid_sync<kNumMPs, 0>(workspace, mp_idx, thread_idx, dispatch_setup_sync);
+      }
+      // Each CTA already owns a disjoint reservation. All remote indices are
+      // published before the grid sync that precedes count publication.
       for_each_source_token([&](uint32_t token_idx) {
         int32_t expert_idx = -1;
         if (lane_idx < kNumTopk) {
@@ -490,19 +674,31 @@ __global__ __launch_bounds__(kNumThreads,
           const uint32_t dst_rank_idx         = expert_idx / kNumExpertsPerRank;
           const uint32_t dst_local_expert_idx = expert_idx % kNumExpertsPerRank;
           const uint64_t expert_status        = ld_volatile_global(workspace.get_expert_send_count_ptr(expert_idx));
+          const uint32_t route_count          = static_cast<uint32_t>(expert_status);
+          // The dispatch grid rendezvous completed every CTA's reservations
+          // and writes. Empty reservations can skip the atomic, while the
+          // published high word still confirms all CTAs to the receiver.
+          const uint64_t recv_status =
+              compact_reservations ? (static_cast<uint64_t>(kNumMPs) << 32) | route_count : expert_status;
           st_relaxed_sys_global(
               sym_buffer.map(workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
                              dst_rank_idx),
-              expert_status & 0xffffffffull);
+              route_count);
           atomic_add_global_u64(reinterpret_cast<unsigned long long*>(sym_buffer.map(
                                     workspace.get_expert_recv_count_sum_ptr(dst_local_expert_idx), dst_rank_idx)),
-                                static_cast<unsigned long long>(expert_status));
+                                static_cast<unsigned long long>(recv_status));
         }
       }
 
       __threadfence_system();
+      // The preceding grid sync covered all source indices. Since only CTA 0
+      // publishes counts, synchronize its publishers locally before signaling.
+      if constexpr (kShortDispatch) dispatch_setup_sync();
       mtlink_barrier<kNumRanks, kNumMPs, kNumDispatchSetupThreads, 0, 1, true>(
-          workspace, sym_buffer, mp_idx, thread_idx, dispatch_setup_sync, true, true);
+          workspace, sym_buffer, mp_idx, thread_idx, dispatch_setup_sync, !kShortDispatch, true);
+      if constexpr (kTraceDispatch) {
+        if (thread_idx == 0) gateup_epilogue_trace_stamp(dispatch_trace, 1);
+      }
       const uint32_t dispatch_ready_barrier =
           static_cast<uint32_t>(reinterpret_cast<uint64_t>(&barrier_storage->DispatchReady)) +
           ConsumerBarrier::ReservedAsyncBarrierCount;
@@ -514,11 +710,14 @@ __global__ __launch_bounds__(kNumThreads,
         // The route loop below is latency-sensitive.  Build one CTA-wide prefix
         // table with a single warp, using all 32 lanes to avoid serial HBM loads.
         if (dispatch_warp_idx == 0) {
-          uint32_t pool_block_prefix = 0;
-          for (uint32_t expert_base = 0; expert_base < kNumExperts; expert_base += mutlass::NumThreadsPerWarp) {
+          uint32_t       pool_block_prefix = 0;
+          const uint32_t prefix_experts    = local_expert_prefix ? kNumExpertsPerRank : kNumExperts;
+          for (uint32_t expert_base = 0; expert_base < prefix_experts; expert_base += mutlass::NumThreadsPerWarp) {
             const uint32_t expert_idx = expert_base + lane_idx;
             const uint32_t expert_tokens =
-                static_cast<uint32_t>(ld_volatile_global(workspace.get_expert_recv_count_sum_ptr(expert_idx)));
+                expert_idx < prefix_experts
+                    ? static_cast<uint32_t>(ld_volatile_global(workspace.get_expert_recv_count_sum_ptr(expert_idx)))
+                    : 0u;
             const uint32_t expert_blocks = math::ceil_div(expert_tokens, kBlockM);
             uint32_t       inclusive     = expert_blocks;
 #pragma unroll
@@ -528,7 +727,9 @@ __global__ __launch_bounds__(kNumThreads,
                 inclusive += previous;
               }
             }
-            smem_expert_count[expert_idx] = pool_block_prefix + inclusive - expert_blocks;
+            if (expert_idx < prefix_experts) {
+              smem_expert_count[expert_idx] = pool_block_prefix + inclusive - expert_blocks;
+            }
             pool_block_prefix += __shfl_sync(0xffffffffu, inclusive, mutlass::NumThreadsPerWarp - 1);
           }
           for (uint32_t local_expert_idx = lane_idx; local_expert_idx < kNumExpertsPerRank;
@@ -615,16 +816,42 @@ __global__ __launch_bounds__(kNumThreads,
                 sym_buffer.map(input_token_buffer.get_data_buffer(source_token_idx).get_base_ptr(), source_rank_idx);
             const auto* src_sf = sym_buffer.map(
                 input_sf_buffer.get_data_buffer(source_token_idx).get_base_ptr<uint32_t>(), source_rank_idx);
+            const uint32_t token_barrier =
+                static_cast<uint32_t>(reinterpret_cast<uint64_t>(&barrier_storage->TokenPull)) +
+                ConsumerBarrier::ReservedAsyncBarrierCount + dispatch_warp_idx;
+            auto* token_smem =
+                smem_buffer + kDispatchScratchOffset + kDispatchCountScratch + dispatch_warp_idx * kDispatchTokenStride;
+            uint32_t token_phase = 0;
+            if constexpr (kDispatchTme) {
+              static_assert(!kTrimUnusedDispatchScratch);
+              if (lane_idx == 0) {
+                mutlass::arch::AsyncTransactionBarrier::expect_transaction(token_barrier, kHidden);
+                mute::MP31_BLK_COPY_G2S::copy(src_token, token_barrier, token_smem, kHidden);
+                token_phase = ConsumerBarrier::arrive<true>(token_barrier);
+              }
+            }
             for (uint32_t sf = lane_idx; sf < kNumSF; sf += mutlass::NumThreadsPerWarp) {
               reinterpret_cast<uint32_t*>(l1_acts_sf)[static_cast<uint64_t>(ring_pool_token) * kNumSF + sf] =
                   src_sf[sf];
             }
+            if constexpr (kDispatchTme) {
+              if (lane_idx == 0) ConsumerBarrier::wait(token_barrier, token_phase);
+            }
             __syncwarp();
             auto* dst =
                 reinterpret_cast<PrefillStage1B512*>(l1_acts + static_cast<uint64_t>(ring_pool_token) * kHidden);
-            for (uint32_t i = lane_idx; i < kHidden / sizeof(PrefillStage1B512); i += mutlass::NumThreadsPerWarp) {
-              dst[i] = reinterpret_cast<const PrefillStage1B512*>(src_token)[i];
+            if constexpr (kDispatchTmeStore) {
+              mute::MP31_BLK_COPY_S2G::copy(token_smem, dst, kHidden);
+              mute::tme_store_arrive();
+              mute::tme_store_wait();
+            } else {
+              const auto* row_source = kDispatchTme ? reinterpret_cast<const PrefillStage1B512*>(token_smem)
+                                                    : reinterpret_cast<const PrefillStage1B512*>(src_token);
+              for (uint32_t i = lane_idx; i < kHidden / sizeof(PrefillStage1B512); i += mutlass::NumThreadsPerWarp) {
+                dst[i] = row_source[i];
+              }
             }
+            if constexpr (kDispatchTme) __syncwarp();
             ++copied;
           }
           __syncwarp();
@@ -634,8 +861,13 @@ __global__ __launch_bounds__(kNumThreads,
             atomic_add_global_u32(workspace.get_l1_arrival_count_ptr(pool_block), copied);
         }
 
-        mtlink_barrier<kNumRanks, kNumMPs, kNumDispatchThreads, 1, 2, true>(
-            workspace, sym_buffer, mp_idx, thread_idx, dispatch_sync, true, false);
+        if constexpr (kTraceDispatch) {
+          if (lane_idx == 0) gateup_epilogue_trace_stamp(dispatch_trace, 3 + dispatch_warp_idx);
+        }
+        if constexpr (!kEarlyWorkspaceCleanup) {
+          mtlink_barrier<kNumRanks, kNumMPs, kNumDispatchThreads, 1, 2, true>(
+              workspace, sym_buffer, mp_idx, thread_idx, dispatch_sync, true, false);
+        }
       }
     }
   }
@@ -662,16 +894,27 @@ __global__ __launch_bounds__(kNumThreads,
                                               mute::TME::SmemSwizzleStride::B256,
                                               mute::TME::SmemSwizzleLine::B256,
                                               mute::TME::CacheHint::CACHE_NORMAL,
-                                              mute::TME::CacheHint::CACHE_NONE,
+                                              kCacheActivations ? mute::TME::CacheHint::CACHE_NORMAL
+                                                                : mute::TME::CacheHint::CACHE_NONE,
                                               mute::PrefetchSize::B128>;
+      using TmeLoadDownA =
+          mute::MP31_TME_LOAD_3D<mute::TME::SmemSwizzleGranularity::B16,
+                                 mute::TME::SmemSwizzleStride::B256,
+                                 mute::TME::SmemSwizzleLine::B256,
+                                 mute::TME::CacheHint::CACHE_NORMAL,
+                                 (kCacheDownActivations || kCacheActivations) ? mute::TME::CacheHint::CACHE_NORMAL
+                                                                              : mute::TME::CacheHint::CACHE_NONE,
+                                 mute::PrefetchSize::B128>;
       using TmeLoadB = mute::MP31_TME_LOAD_3D<mute::TME::SmemSwizzleGranularity::B16,
                                               mute::TME::SmemSwizzleStride::B256,
                                               mute::TME::SmemSwizzleLine::B256,
-                                              mute::TME::CacheHint::CACHE_NORMAL,
+                                              kWeightCacheOnce ? mute::TME::CacheHint::CACHE_ONCE
+                                                               : mute::TME::CacheHint::CACHE_NORMAL,
                                               mute::TME::CacheHint::CACHE_NONE,
-                                              mute::PrefetchSize::B128>;
+                                              kWeightNoPrefetch ? mute::PrefetchSize::NONE : mute::PrefetchSize::B128>;
       if (is_tme_issue_warp) {
         Scheduler scheduler(workspace);
+        uint32_t  descriptor_index = 0;
         scheduler.init_l1_dispatch_count_scheduler();
         if constexpr (kL1RingEnabled) {
           // Preserve the weight-friendly grouped swizzle while the routed pool
@@ -711,15 +954,23 @@ __global__ __launch_bounds__(kNumThreads,
             while (next_up.is_valid() || next_down.is_valid()) {
               uint32_t phase = 0;
               if (mutlass::canonical_lane_idx() == 0) {
-                if (next_down.is_valid() && ld_volatile_global(workspace.get_l2_arrival_mask_ptr(
-                                                next_down.pool_block_idx)) == kL1ConsumedFullMask) {
-                  phase = 2;
-                } else if (next_up.is_valid() && ld_volatile_global(workspace.get_l1_arrival_count_ptr(
-                                                     next_up.pool_block_idx)) == next_up.valid_m) {
-                  phase = 1;
-                } else {
-                  __nanosleep(20);
+                if constexpr (kPreferGateUp) {
+                  if (next_up.is_valid() && ld_volatile_global(workspace.get_l1_arrival_count_ptr(
+                                                next_up.pool_block_idx)) == next_up.valid_m) {
+                    phase = 1;
+                  }
                 }
+                if (phase == 0 && next_down.is_valid() &&
+                    ld_volatile_global(workspace.get_l2_arrival_mask_ptr(next_down.pool_block_idx)) ==
+                        kL1ConsumedFullMask) {
+                  phase = 2;
+                } else if constexpr (!kPreferGateUp) {
+                  if (next_up.is_valid() && ld_volatile_global(workspace.get_l1_arrival_count_ptr(
+                                                next_up.pool_block_idx)) == next_up.valid_m) {
+                    phase = 1;
+                  }
+                }
+                if (phase == 0) __nanosleep(20);
               }
               phase = __shfl_sync(0xffffffffu, phase, 0);
               if (phase == 2) {
@@ -734,7 +985,18 @@ __global__ __launch_bounds__(kNumThreads,
                 break;
               }
             }
-            if (mutlass::canonical_lane_idx() == 0) {
+            if constexpr (kAsyncTileDescriptor) {
+              if (descriptor_index != 0) {
+                ConsumerBarrier::wait(tile_desc_barrier_base + 1, (descriptor_index - 1) & 1u);
+              }
+              if (mutlass::canonical_lane_idx() == 0) {
+                next_desc.store_to_smem(smem_l1_tile_desc);
+                __threadfence_block();
+              }
+              __syncwarp();
+              ConsumerBarrier::arrive<false>(tile_desc_barrier_base);
+              ++descriptor_index;
+            } else if (mutlass::canonical_lane_idx() == 0) {
               next_desc.store_to_smem(smem_l1_tile_desc);
               if constexpr (kPrefetchNextTile) {
                 __threadfence_block();
@@ -753,11 +1015,12 @@ __global__ __launch_bounds__(kNumThreads,
             }
           }
           __syncwarp();
-          if constexpr (!kPrefetchNextTile) {
+          if constexpr (!kPrefetchNextTile && !kAsyncTileDescriptor) {
             tile_desc_sync();
           }
-          const stage1_sched::L1TileDesc desc =
-              kPrefetchNextTile ? next_desc : stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
+          const stage1_sched::L1TileDesc desc = (kPrefetchNextTile || kAsyncTileDescriptor)
+                                                    ? next_desc
+                                                    : stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
           if (!desc.is_valid()) {
             if constexpr (kPrefetchNextTile) {
               tile_desc_sync();
@@ -784,7 +1047,7 @@ __global__ __launch_bounds__(kNumThreads,
           const uint32_t rows_to_iterate = kComputeM == kBlockM ? 1u : desc.valid_m;
           MUTLASS_PRAGMA_NO_UNROLL
           for (uint32_t m_offset = 0; m_offset < rows_to_iterate; m_offset += kComputeM) {
-            if constexpr (kComputeM < kBlockM && !kPrefetchNextTile) {
+            if constexpr (kComputeM < kBlockM && !kPrefetchNextTile && !kAsyncTileDescriptor) {
               if (m_offset != 0) tile_desc_sync();
             }
             if constexpr (kFuseDownAndCombine) {
@@ -795,25 +1058,32 @@ __global__ __launch_bounds__(kNumThreads,
                   pipeline.producer_acquire(pipe_write);
                   const uint32_t bar_id = pipeline.producer_get_barrier_id(pipe_write);
                   auto           tAsA   = sA(_, _, stage);
-                  TmeLoadA::copy(&tensor_map_l2_acts,
-                                 bar_id,
-                                 raw_pointer_cast(tAsA.data()),
-                                 static_cast<int32_t>(kb * kBlockK),
-                                 static_cast<int32_t>(m_base + m_offset),
-                                 0,
-                                 static_cast<int32_t>(kBlockK),
-                                 static_cast<int32_t>(kComputeM),
-                                 1);
+                  TmeLoadDownA::copy(&tensor_map_l2_acts,
+                                     bar_id,
+                                     raw_pointer_cast(tAsA.data()),
+                                     static_cast<int32_t>(kb * kBlockK),
+                                     static_cast<int32_t>(m_base + m_offset),
+                                     0,
+                                     static_cast<int32_t>(kBlockK),
+                                     static_cast<int32_t>(kComputeM),
+                                     1);
                   auto tBsB = sB(_, _, stage);
-                  TmeLoadB::copy(&tensor_map_l2_weights,
-                                 bar_id,
-                                 raw_pointer_cast(tBsB.data()),
-                                 static_cast<int32_t>(kb * kBlockK),
-                                 static_cast<int32_t>(n_block_idx * kBlockN),
-                                 static_cast<int32_t>(expert_idx),
-                                 static_cast<int32_t>(kBlockK),
-                                 static_cast<int32_t>(kBlockN),
-                                 1);
+                  if constexpr (kPackedWeights) {
+                    const auto tile =
+                        static_cast<int32_t>((expert_idx * (kHidden / kBlockN) + n_block_idx) * kNumDownKBlocks + kb);
+                    TmeLoadB::copy(
+                        &tensor_map_l2_weights, bar_id, raw_pointer_cast(tBsB.data()), 0, 0, tile, kBlockK, kBlockN, 1);
+                  } else {
+                    TmeLoadB::copy(&tensor_map_l2_weights,
+                                   bar_id,
+                                   raw_pointer_cast(tBsB.data()),
+                                   static_cast<int32_t>(kb * kBlockK),
+                                   static_cast<int32_t>(n_block_idx * kBlockN),
+                                   static_cast<int32_t>(expert_idx),
+                                   static_cast<int32_t>(kBlockK),
+                                   static_cast<int32_t>(kBlockN),
+                                   1);
+                  }
                   ++pipe_write;
                   if constexpr (kPrefetchNextTile) {
                     if (kb == 0) tile_desc_sync();
@@ -838,15 +1108,22 @@ __global__ __launch_bounds__(kNumThreads,
                              static_cast<int32_t>(kComputeM),
                              1);
               auto tBsB = sB(_, _, stage);
-              TmeLoadB::copy(&tensor_map_l1_weights,
-                             bar_id,
-                             raw_pointer_cast(tBsB.data()),
-                             static_cast<int32_t>(kb * kBlockK),
-                             static_cast<int32_t>(n_block_idx * kBlockN),
-                             static_cast<int32_t>(expert_idx),
-                             static_cast<int32_t>(kBlockK),
-                             static_cast<int32_t>(kBlockN),
-                             1);
+              if constexpr (kPackedWeights) {
+                const auto tile =
+                    static_cast<int32_t>((expert_idx * (kL1ShapeN / kBlockN) + n_block_idx) * kNumKBlocks + kb);
+                TmeLoadB::copy(
+                    &tensor_map_l1_weights, bar_id, raw_pointer_cast(tBsB.data()), 0, 0, tile, kBlockK, kBlockN, 1);
+              } else {
+                TmeLoadB::copy(&tensor_map_l1_weights,
+                               bar_id,
+                               raw_pointer_cast(tBsB.data()),
+                               static_cast<int32_t>(kb * kBlockK),
+                               static_cast<int32_t>(n_block_idx * kBlockN),
+                               static_cast<int32_t>(expert_idx),
+                               static_cast<int32_t>(kBlockK),
+                               static_cast<int32_t>(kBlockN),
+                               1);
+              }
               ++pipe_write;
               if constexpr (kPrefetchNextTile) {
                 if (kb == 0) tile_desc_sync();
@@ -857,9 +1134,30 @@ __global__ __launch_bounds__(kNumThreads,
       } else if (is_consumer_squad) {
         const int consumer_thread_idx = compute_thread_idx - int(kNumEffectiveLoadWarpSquads * kNumThreadsPerWarpSquad);
         const int mma_squad           = squad - kNumEffectiveLoadWarpSquads;
-        uint32_t  consumer_local_phase      = 0;
-        uint32_t  consumer_barrier_call_idx = 0;
-        auto      consumer_sync_async       = [&]() {
+        uint32_t  consumer_local_phase  = 0;
+        uint32_t  epilogue_write_index  = 0;
+        uint32_t  epilogue_traced_index = 0;
+        uint32_t  descriptor_index      = 0;
+        bool      first_gateup          = true;
+        bool      first_down            = true;
+
+        auto reserve_epilogue_slot = [&]() {
+          const uint32_t slot = epilogue_write_index % kEpilogueMailboxSlots;
+          if (epilogue_write_index >= kEpilogueMailboxSlots) {
+            const uint32_t previous_phase = (epilogue_write_index / kEpilogueMailboxSlots - 1) & 1u;
+            ConsumerBarrier::wait(kEpilogueFreeBarrierBase + slot, previous_phase);
+          }
+          return slot;
+        };
+
+        auto publish_epilogue_slot = [&](uint32_t slot, const GateUpEpilogueTile& tile) {
+          if (consumer_thread_idx == 0) epilogue_tiles[slot] = tile;
+          __threadfence_block();
+          ConsumerBarrier::arrive<false>(kEpilogueFullBarrierBase + slot);
+          ++epilogue_write_index;
+        };
+        uint32_t consumer_barrier_call_idx = 0;
+        auto     consumer_sync_async       = [&]() {
           const uint32_t barrier_idx = consumer_barrier_base + (consumer_barrier_call_idx & 1u);
           const unsigned phase       = ConsumerBarrier::arrive<true>(barrier_idx);
           ConsumerBarrier::wait(barrier_idx, phase);
@@ -893,8 +1191,18 @@ __global__ __launch_bounds__(kNumThreads,
             __musa_loop_transparent_outermost();
           }
 #endif
-          tile_desc_sync();
+          if constexpr (kAsyncTileDescriptor) {
+            ConsumerBarrier::wait(tile_desc_barrier_base, descriptor_index & 1u);
+          } else {
+            tile_desc_sync();
+          }
           const stage1_sched::L1TileDesc desc = stage1_sched::L1TileDesc::load_from_smem(smem_l1_tile_desc);
+          if constexpr (kAsyncTileDescriptor) {
+            __threadfence_block();
+            __syncwarp();
+            ConsumerBarrier::arrive<false>(tile_desc_barrier_base + 1);
+            ++descriptor_index;
+          }
           if (!desc.is_valid()) {
             break;
           }
@@ -906,7 +1214,7 @@ __global__ __launch_bounds__(kNumThreads,
           const uint32_t rows_to_iterate = kComputeM == kBlockM ? 1u : desc.valid_m;
           MUTLASS_PRAGMA_NO_UNROLL
           for (uint32_t m_offset = 0; m_offset < rows_to_iterate; m_offset += kComputeM) {
-            if constexpr (kComputeM < kBlockM) {
+            if constexpr (kComputeM < kBlockM && !kAsyncTileDescriptor) {
               if (m_offset != 0) tile_desc_sync();
             }
             const uint32_t valid_m     = kComputeM == kBlockM ? desc.valid_m : min(kComputeM, desc.valid_m - m_offset);
@@ -973,12 +1281,20 @@ __global__ __launch_bounds__(kNumThreads,
                                                                                  typename ScaleATensor::engine_type,
                                                                                  typename ScaleATensor::layout_type,
                                                                                  typename ScaleBTensor::engine_type,
-                                                                                 typename ScaleBTensor::layout_type>;
+                                                                                 typename ScaleBTensor::layout_type,
+                                                                                 kBurstScale>;
             const uint32_t mma_per_iter = static_cast<uint32_t>(size<2>(tCrA));
             IterAccum      accumulation(rAcc, mma_per_iter, mma_per_iter, tCrScaleA, tCrScaleB);
             accumulation.initializeA(scale_copy_a, tCgScaleA0, tCrScaleA);
             accumulation.initializeB(scale_copy_b, tCgScaleB0, tCrScaleB);
 
+            uint64_t* prior_epilogue_trace = nullptr;
+            if constexpr (kTraceSplitGateUp) {
+              if (consumer_thread_idx == 0 && epilogue_traced_index != epilogue_write_index) {
+                prior_epilogue_trace  = gateup_epilogue_trace_record(fused.epilogue_trace, epilogue_write_index - 1);
+                epilogue_traced_index = epilogue_write_index;
+              }
+            }
             MUTLASS_PRAGMA_NO_UNROLL
             for (uint32_t kb = 0; kb < k_blocks; ++kb) {
               Tensor tCgScaleA = thr_mma.partition_C(gScaleA(_, kb).compose(ScaleAViewAsCLayout{}));
@@ -993,6 +1309,21 @@ __global__ __launch_bounds__(kNumThreads,
               pipeline.consumer_wait(pipe_read, mma_squad);
               pipeline_seq.wait();
               const int stage = int(pipe_read.index());
+              if constexpr (kTraceDispatch) {
+                if (first_gateup && !is_down && kb == 0 && consumer_thread_idx == 0) {
+                  gateup_epilogue_trace_stamp(dispatch_trace, 2);
+                  first_gateup = false;
+                }
+              }
+              if constexpr (kTracePhases) {
+                if (first_down && is_down && kb == 0 && consumer_thread_idx == 0) {
+                  gateup_epilogue_trace_stamp(dispatch_trace, 6);
+                  first_down = false;
+                }
+              }
+              if constexpr (kTraceSplitGateUp) {
+                if (kb == 0) gateup_epilogue_trace_stamp(prior_epilogue_trace, 0);
+              }
               MUTE_UNROLL
               for (int mma_k = 0; mma_k < size<2>(tCrA); ++mma_k) {
                 gemm(tiled_mma, tCrA(_, _, mma_k, stage), tCrB(_, _, mma_k, stage), accumulation());
@@ -1005,6 +1336,42 @@ __global__ __launch_bounds__(kNumThreads,
               ++pipe_read;
             }
             accumulation.scale_residue_if_needed(tCrScaleA, tCrScaleB);
+            if constexpr (kTraceSplitGateUp) gateup_epilogue_trace_stamp(prior_epilogue_trace, 1);
+            if constexpr (kTracePhases) {
+              if (consumer_thread_idx == 0) gateup_epilogue_trace_stamp(dispatch_trace, is_down ? 8 : 7);
+            }
+            if constexpr (kSplitGateUpEpilogue) {
+              if (!is_down || kSplitDownEpilogue) {
+                const uint32_t slot    = reserve_epilogue_slot();
+                auto*          payload = epilogue_payload + slot * kEpilogueSlotWords;
+                if (kVectorDownStore && is_down) {
+                  const auto coords =
+                      thr_mma.partition_C(make_identity_tensor(make_shape(Int<kComputeM>{}, Int<kBlockN>{})));
+                  auto* swizzled = reinterpret_cast<ElementD*>(payload);
+                  MUTE_UNROLL
+                  for (int i = 0; i < kAccumPerThread; ++i) {
+                    const uint32_t row = get<0>(coords(i));
+                    const uint32_t col = get<1>(coords(i));
+                    if (row < valid_m) {
+                      const uint32_t swizzled_col            = col ^ ((row & 7u) * (sizeof(uint4) / sizeof(ElementD)));
+                      swizzled[row * kBlockN + swizzled_col] = ElementD(rAcc(i));
+                    }
+                  }
+                } else {
+                  MUTE_UNROLL
+                  for (int group = 0; group < kAccumPerThread / 4; ++group) {
+                    if (row_base + (group / 4) * 16u < valid_m) {
+                      const int i                                           = group * 4;
+                      payload[group * kNumMmaThreads + consumer_thread_idx] = mp31::pack_bf16x4(
+                          ElementD(rAcc(i)), ElementD(rAcc(i + 1)), ElementD(rAcc(i + 2)), ElementD(rAcc(i + 3)));
+                    }
+                  }
+                }
+                publish_epilogue_slot(
+                    slot, {pool_block_idx, n_block_idx, m_offset, valid_m, last_stripe, kSplitDownEpilogue && is_down});
+                continue;
+              }
+            }
             if constexpr (kFuseDownAndCombine) {
               // All squads must finish reading the previous tile before its
               // last B stage becomes scratch. The loader may refill the other
@@ -1031,55 +1398,19 @@ __global__ __launch_bounds__(kNumThreads,
 
             if constexpr (kFuseDownAndCombine) {
               if (is_down) {
-                auto          cD               = make_identity_tensor(make_shape(Int<kComputeM>{}, Int<kBlockN>{}));
-                auto          tCcD             = thr_mma.partition_C(cD);
-                constexpr int kAccumColsPerRow = 16;
-                constexpr int kAccumRowGroups  = kAccumPerThread / kAccumColsPerRow;
-                constexpr int kAccumColStride  = 8;
-                static_assert(size(rAcc) == kAccumPerThread, "Unexpected prefill C fragment layout");
-                static_assert(sizeof(ElementD) == 2, "Stage 2 2D store expects 16-bit output");
-                MUTLASS_PRAGMA_NO_UNROLL
-                for (int row_group = 0; row_group < kAccumRowGroups; ++row_group) {
-                  const int      first_i     = row_group * kAccumColsPerRow;
-                  const auto     first_coord = tCcD(first_i);
-                  const uint32_t row         = static_cast<uint32_t>(get<0>(first_coord));
-                  if (row >= valid_m) {
-                    continue;
-                  }
-                  const uint32_t pool_token_idx = pool_block_idx * kBlockM + m_offset + row;
-                  const auto     metadata       = *workspace.get_token_src_metadata_ptr(pool_token_idx);
-                  const auto destination = combine_token_buffer.get_rank_buffer(metadata.topk_idx<kPreweightRouting>())
-                                               .get_data_buffer(metadata.token_idx<kPreweightRouting>());
-                  auto* destination_ptr =
-                      sym_buffer.map(destination.template get_base_ptr<ElementD>() + n_block_idx * kBlockN,
-                                     metadata.rank_idx<kPreweightRouting>());
-                  // The MP31 CLayout is first_col + col_group * 8. One B512 2D
-                  // store covers all 16 accumulator columns in the row group.
-                  constexpr int kStoreCols = 16;
-                  static_assert(kAccumColsPerRow % kStoreCols == 0);
-                  const uint32_t first_col = static_cast<uint32_t>(get<1>(first_coord));
-                  MUTE_UNROLL
-                  for (int store_group = 0; store_group < kAccumColsPerRow / kStoreCols; ++store_group) {
-                    PrefillStage2LsuStoreFragment store_fragment;
-                    MUTE_UNROLL
-                    for (int c = 0; c < kStoreCols; c += 4) {
-                      const int      i    = first_i + store_group * kStoreCols + c;
-                      const uint64_t bf16 = activation_scratch[(i / 4) * kNumMmaThreads + consumer_thread_idx];
-                      MUTE_UNROLL
-                      for (int lane = 0; lane < 4; ++lane) {
-                        store_fragment[c + lane] = static_cast<uint16_t>(bf16 >> (lane * 16));
-                      }
-                    }
-                    prefill_stage2_lsu_store_2d_i32_i16(
-                        store_fragment,
-                        reinterpret_cast<uint16_t*>(destination_ptr + first_col +
-                                                    store_group * kStoreCols * kAccumColStride),
-                        sizeof(ElementD),
-                        kStoreCols,
-                        kAccumColStride * sizeof(ElementD));
-                  }
-                }
+                store_down_tile<TiledMma, kComputeM, kBlockN, kPreweightRouting>(consumer_thread_idx,
+                                                                                 pool_block_idx,
+                                                                                 n_block_idx,
+                                                                                 m_offset,
+                                                                                 valid_m,
+                                                                                 activation_scratch,
+                                                                                 workspace,
+                                                                                 combine_token_buffer,
+                                                                                 sym_buffer);
                 consumer_sync_async();
+                if constexpr (kTracePhases) {
+                  if (consumer_thread_idx == 0) gateup_epilogue_trace_stamp(dispatch_trace, 10);
+                }
                 continue;
               }
             }
@@ -1343,6 +1674,95 @@ __global__ __launch_bounds__(kNumThreads,
             consumer_sync_async();
           }
         }
+        if constexpr (kSplitGateUpEpilogue) {
+          publish_epilogue_slot(reserve_epilogue_slot(), {0, 0, 0, 0, false, false});
+        }
+      } else if constexpr (kSplitGateUpEpilogue) {
+        const uint32_t tid           = threadIdx.x - kTotalWarpSquads * kNumThreadsPerWarpSquad;
+        uint32_t       sync_count    = 0;
+        auto           epilogue_sync = [&]() {
+          const uint32_t barrier = kEpilogueSyncBarrierBase + (sync_count++ & 1u);
+          const auto     phase   = ConsumerBarrier::arrive<true>(barrier);
+          ConsumerBarrier::wait(barrier, phase);
+        };
+
+        for (uint32_t index = 0;; ++index) {
+          const uint32_t slot  = index % kEpilogueMailboxSlots;
+          const uint32_t phase = (index / kEpilogueMailboxSlots) & 1u;
+          ConsumerBarrier::wait(kEpilogueFullBarrierBase + slot, phase);
+          const GateUpEpilogueTile tile = epilogue_tiles[slot];
+          if (tile.valid_rows == 0) break;
+          auto* payload = epilogue_payload + slot * kEpilogueSlotWords;
+          if constexpr (kSplitDownEpilogue) {
+            if (tile.is_down) {
+              if constexpr (kVectorDownStore) {
+                store_down_tile_vector<kBlockN, kNumMmaWarps, kPreweightRouting>(
+                    tile, tid, payload, workspace, combine_token_buffer, sym_buffer);
+              } else {
+                store_down_tile<TiledMma, kComputeM, kBlockN, kPreweightRouting>(tid,
+                                                                                 tile.pool_block,
+                                                                                 tile.n_block,
+                                                                                 tile.row_offset,
+                                                                                 tile.valid_rows,
+                                                                                 payload,
+                                                                                 workspace,
+                                                                                 combine_token_buffer,
+                                                                                 sym_buffer);
+              }
+              if constexpr (!kDownReleaseJoinsEpilogue) epilogue_sync();
+              if constexpr (kTracePhases) {
+                if (tid == 0) gateup_epilogue_trace_stamp(dispatch_trace, 10);
+              }
+              ConsumerBarrier::arrive<false>(kEpilogueFreeBarrierBase + slot);
+              continue;
+            }
+          }
+          if constexpr (kL1RingEnabled) {
+            if (tile.last_stripe && tid == 0) {
+              __threadfence_system_noflush();
+              atomicOr(reinterpret_cast<unsigned long long*>(
+                           __musa_ptr_gen_to_global(workspace.get_l1_consumed_mask_ptr(tile.pool_block))),
+                       1ull << tile.n_block);
+            }
+          }
+
+          uint64_t* trace = nullptr;
+          if constexpr (kTraceSplitGateUp) {
+            if (tid == 0) trace = gateup_epilogue_trace_record(fused.epilogue_trace, index);
+          }
+          run_gateup_epilogue<kComputeM,
+                              kIntermediateHidden,
+                              kPreweightRouting,
+                              kTraceSplitGateUp,
+                              kRegisterSwiGLU,
+                              kOctetScales>(tile,
+                                            tid,
+                                            payload,
+                                            shared.smem_output_amax.data(),
+                                            l2_acts,
+                                            l2_acts_sf,
+                                            workspace,
+                                            activation_clamp,
+                                            epilogue_sync,
+                                            trace);
+          if (tile.last_stripe && tid == 0) {
+            if constexpr (kFixedNumTokens == 0) {
+              if (fused.timeline) atomic_add_global_u32(fused.timeline, 1u);
+            }
+            __threadfence_system_noflush();
+            atomicOr(reinterpret_cast<unsigned long long*>(
+                         __musa_ptr_gen_to_global(workspace.get_l2_arrival_mask_ptr(tile.pool_block))),
+                     1ull << tile.n_block);
+          }
+          if constexpr (kTraceSplitGateUp) {
+            if (tid == 0) gateup_epilogue_trace_stamp(trace, 4);
+          }
+          if constexpr (kTracePhases) {
+            if (tid == 0) gateup_epilogue_trace_stamp(dispatch_trace, 9);
+          }
+          if constexpr (!kOctetScales) epilogue_sync();
+          ConsumerBarrier::arrive<false>(kEpilogueFreeBarrierBase + slot);
+        }
       }
     }
   }
@@ -1350,8 +1770,23 @@ __global__ __launch_bounds__(kNumThreads,
   if constexpr (kFuseDownAndCombine) {
     // All Down CTAs and peer writes have finished before reading local partials.
     __threadfence_system_noflush();
+    if constexpr (kTracePhases) {
+      if (threadIdx.x == 0) gateup_epilogue_trace_stamp(dispatch_trace, 11);
+    }
+    if constexpr (kEarlyWorkspaceCleanup) {
+      // Local dispatch and compute have finished. Receivers only need the
+      // combine buffer after this point, so reset routing state before joining
+      // the peer fence. The next launch's metadata barrier protects reuse of
+      // the combine buffer until all ranks exit this launch.
+      grid_sync<kNumMPs, 3>(workspace, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); });
+      clear_prefill_split_workspace<kNumExperts, kNumRanks, kNumMPs, kNumThreads>(workspace);
+      __threadfence_system_noflush();
+    }
     mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 2, 3, true>(
         workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
+    if constexpr (kTracePhases) {
+      if (threadIdx.x == 0) gateup_epilogue_trace_stamp(dispatch_trace, 12);
+    }
     run_prefill_combine<kNumMaxTokensPerRank,
                         kHidden,
                         kIntermediateHidden,
@@ -1363,13 +1798,22 @@ __global__ __launch_bounds__(kNumThreads,
                         kNumMPs,
                         kNumRanks,
                         kNumThreads,
-                        4,
+                        kCombineTilesPerTask,
                         kPreweightRouting,
-                        kFixedNumTokens>(sym_buffer, num_tokens, fused.output);
-    clear_prefill_split_workspace<kNumExperts, kNumRanks, kNumMPs, kNumThreads>(workspace);
-    __threadfence_system_noflush();
-    mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 3, 4, true>(
-        workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
+                        kFixedNumTokens,
+                        kCombineRouteMask>(sym_buffer, num_tokens, fused.output);
+    if constexpr (kTracePhases) {
+      if (threadIdx.x == 0) gateup_epilogue_trace_stamp(dispatch_trace, 13);
+    }
+    if constexpr (!kEarlyWorkspaceCleanup) {
+      clear_prefill_split_workspace<kNumExperts, kNumRanks, kNumMPs, kNumThreads>(workspace);
+      __threadfence_system_noflush();
+      mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 3, 4, true>(
+          workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
+    }
+    if constexpr (kTracePhases) {
+      if (threadIdx.x == 0) gateup_epilogue_trace_stamp(dispatch_trace, 14);
+    }
   }
 }
 

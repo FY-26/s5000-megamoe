@@ -30,6 +30,7 @@ from mate.jit.runtime import ffi_to_torch
 from mate.mega_moe import (
     SymmBuffer as SymmBuffer,
     fp8_fp8_mega_moe as fp8_fp8_mega_moe,
+    fp8_fp8_mega_moe_single_decode as fp8_fp8_mega_moe_single_decode,
     fp8_fp8_mega_moe_single_kernel as fp8_fp8_mega_moe_single_kernel,
     get_symm_buffer_for_mega_moe as get_symm_buffer_for_mega_moe,
     get_token_alignment_for_mega_moe as get_token_alignment_for_mega_moe,

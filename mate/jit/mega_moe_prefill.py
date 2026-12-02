@@ -237,12 +237,73 @@ def _fused_prefill_kernel_name(
     prefetch_next_tile: bool = False,
     preweight_routing: bool = False,
     fixed_num_tokens: int = 0,
+    split_gateup_mode: int = 0,
+    pipeline_stages: int = 0,
 ) -> str:
     variant = f"bm{compute_m}" if compute_m < PREFILL_BLOCK_M else "u64"
     if prefetch_next_tile:
         variant += "_prefetch_reuse"
     if preweight_routing:
         variant += "_preweighted"
+    if split_gateup_mode:
+        variant += {
+            1: "_split_epi",
+            2: "_split_epi_trace",
+            3: "_split_epi_dispatch",
+            4: "_split_epi_dispatch_trace",
+            5: "_split_epi_dispatch_down",
+            6: "_split_epi_dispatch_phases",
+            7: "_split_epi_dispatch_down_phases",
+            8: "_split_epi_down_short_dispatch",
+            9: "_split_epi_down_short_dispatch_phases",
+            10: "_split_epi_gateup_first",
+            11: "_split_epi_cache_down",
+            12: "_split_epi_gateup_first_phases",
+            13: "_split_epi_cache_down_phases",
+            14: "_split_epi_compact_dispatch",
+            15: "_split_epi_compact_dispatch_phases",
+            16: "_split_epi_compact_dispatch_ctas7",
+            17: "_split_epi_compact_dispatch_ctas14",
+            18: "_split_epi_compact_register_swiglu",
+            19: "_split_epi_compact_setup_warps4",
+            20: "_split_epi_compact_dispatch_ctas7_setup_warps4",
+            21: "_compact_c7",
+            22: "_compact_c14",
+            23: "_split_c7",
+            24: "_split_c14",
+            25: "_split_early_cleanup",
+            26: "_split_vector_down",
+            27: "_split_early_cleanup_vector_down",
+            28: "_split_octet_scales",
+            29: "_split_octet_scales_combine6",
+            30: "_split_dispatch_tme",
+            31: "_split_async_descriptor",
+            32: "_split_burst_scales",
+            33: "_split_burst_scales_async",
+            34: "_split_tme_burst",
+            35: "_split_tme_burst_mask",
+            36: "_split_tme_mask",
+            37: "_split_tme_one_mailbox",
+            38: "_split_tme_ctas7",
+            39: "_split_tme_ctas8",
+            40: "_split_tme_one_mailbox_ctas8",
+            41: "_split_tme_store",
+            42: "_split_tme_down_release",
+            43: "_split_tme_one_mailbox_store",
+            44: "_split_tme_one_mailbox_down_release",
+            45: "_split_tme_const_prefix",
+            46: "_split_tme_one_mailbox_const_prefix",
+            47: "_split_tme_packed_weights",
+            48: "_split_tme_packed_weights_cached_a",
+            49: "_split_tme_packed_weights_no_prefetch",
+            50: "_split_tme_packed_weights_three_stages",
+            51: "_split_tme_cached_a",
+            52: "_split_tme_stream_weights",
+            53: "_split_tme_packed_stream_weights",
+            54: "_split_tme_packed_gate_first",
+        }[split_gateup_mode]
+    if pipeline_stages:
+        variant += f"_ab{pipeline_stages}"
     if fixed_num_tokens:
         variant += f"_fixed_m{fixed_num_tokens}"
     return _kernel_name(f"mp{config.cc}_single_kernel_swiglu_gateup_{variant}", config)
@@ -259,12 +320,54 @@ def gen_prefill_stage1_spec(
     prefetch_next_tile: bool = False,
     preweight_routing: bool = False,
     fixed_num_tokens: int = 0,
+    split_gateup_mode: int = 0,
+    pipeline_stages: int = 0,
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
     _validate_stage1_profile_mode(profile_mode, kernel_config.num_l1_ring_tokens)
-    owner_ctas = _num_owner_ctas(kernel_config)
+    owner_ctas = {
+        16: 7,
+        17: 14,
+        20: 7,
+        21: 7,
+        22: 14,
+        23: 7,
+        24: 14,
+        25: 14,
+        26: 14,
+        27: 14,
+        28: 14,
+        29: 14,
+        30: 14,
+        31: 14,
+        32: 14,
+        33: 14,
+        34: 14,
+        35: 14,
+        36: 14,
+        37: 14,
+        38: 7,
+        39: 8,
+        40: 8,
+        41: 14,
+        42: 14,
+        43: 14,
+        44: 14,
+        45: 14,
+        46: 14,
+        47: 14,
+        48: 14,
+        49: 14,
+        50: 14,
+        51: 14,
+        52: 14,
+        53: 14,
+        54: 14,
+    }.get(split_gateup_mode, _num_owner_ctas(kernel_config))
+    if kernel_config.num_mps % owner_ctas:
+        raise ValueError("the owner CTA group must divide the MP count")
     if compute_m not in (32, 64, PREFILL_BLOCK_M):
         raise ValueError("compute_m must be 32, 64, or 256")
     if not fused and compute_m != PREFILL_BLOCK_M:
@@ -288,6 +391,36 @@ def gen_prefill_stage1_spec(
         raise ValueError(
             "fixed token count requires single-kernel SwiGLU and must fit the symmetric buffer"
         )
+    if not 0 <= split_gateup_mode <= 54:
+        raise ValueError("invalid split GateUp mode")
+    wide = split_gateup_mode >= 21
+    split_epilogue = bool(split_gateup_mode) and split_gateup_mode not in (21, 22)
+    if wide and (not fused or compute_m != 64 or activation != "swiglu"):
+        raise ValueError("the M64 variants require fused M64 SwiGLU")
+    if split_epilogue and (
+        not fused
+        or compute_m != (64 if wide else 32)
+        or prefetch_next_tile
+        or activation != "swiglu"
+    ):
+        raise ValueError(
+            "split GateUp requires a fused SwiGLU tile with private epilogue storage"
+        )
+    pipe_depth = pipeline_stages or PREFILL_STAGE1_NUM_STAGES
+    if pipeline_stages:
+        allowed_stages = (2, 3) if wide else (2, 3, 4)
+        if (split_epilogue and pipe_depth not in allowed_stages) or (
+            not split_epilogue and (not wide or pipe_depth != 2)
+        ):
+            raise ValueError("unsupported A/B pipeline depth")
+    dispatch_tme = split_gateup_mode == 30 or split_gateup_mode >= 34
+    single_mailbox = split_gateup_mode in (37, 40, 43, 44, 46, 50)
+    if dispatch_tme and pipe_depth != 2 and not single_mailbox:
+        raise ValueError(
+            "dispatch TME scratch requires a two-stage pipeline or a single epilogue mailbox"
+        )
+    trim_dispatch_scratch = (bool(pipeline_stages) or wide) and not dispatch_tme
+    scratch_alignment = 256 if wide else 4096
     if fused:
         kernel_name = _fused_prefill_kernel_name(
             kernel_config,
@@ -295,6 +428,8 @@ def gen_prefill_stage1_spec(
             prefetch_next_tile,
             preweight_routing,
             fixed_num_tokens,
+            split_gateup_mode,
+            pipeline_stages,
         )
     else:
         kernel_name = _stage1_kernel_name(
@@ -303,14 +438,12 @@ def gen_prefill_stage1_spec(
     pool_tokens = _num_max_pool_tokens(kernel_config)
     l1_ring_tokens = _num_l1_ring_tokens(kernel_config)
     compute_smem_size = _align(
-        PREFILL_STAGE1_NUM_STAGES
-        * (compute_m * PREFILL_BLOCK_K + PREFILL_BLOCK_N * PREFILL_BLOCK_K)
+        pipe_depth * (compute_m * PREFILL_BLOCK_K + PREFILL_BLOCK_N * PREFILL_BLOCK_K)
         + (PREFILL_BLOCK_N // 128) * compute_m * 4,
-        4096,
+        scratch_alignment,
     )
-    dispatch_scratch_size = (
-        _align(kernel_config.num_experts * 8, 4096)
-        + _align(kernel_config.hidden, 4096) * 3
+    dispatch_scratch_size = _align(kernel_config.num_experts * 8, scratch_alignment) + (
+        0 if trim_dispatch_scratch else _align(kernel_config.hidden, 4096) * 3
     )
     render_config = {
         **kernel_config.__dict__,
@@ -322,14 +455,24 @@ def gen_prefill_stage1_spec(
         "num_l1_ring_tokens": l1_ring_tokens,
         "num_l1_ring_blocks": l1_ring_tokens // PREFILL_BLOCK_M,
         "num_l1_ring_padded_sf_tokens": l1_ring_tokens,
-        "num_threads": 384
-        if compute_m < PREFILL_BLOCK_M
-        else PREFILL_STAGE1_NUM_THREADS,
+        "num_threads": PREFILL_STAGE1_NUM_THREADS
+        if split_epilogue or compute_m == PREFILL_BLOCK_M
+        else 384,
         "compute_m": compute_m,
         "prefetch_next_tile": prefetch_next_tile,
         "preweight_routing": preweight_routing,
         "fixed_num_tokens": fixed_num_tokens,
-        "smem_size": compute_smem_size + dispatch_scratch_size,
+        "split_gateup_mode": split_gateup_mode,
+        "pipe_depth": pipe_depth,
+        "trim_dispatch_scratch": trim_dispatch_scratch,
+        "packed_weights": split_gateup_mode in (47, 48, 49, 50, 53, 54),
+        "smem_size": compute_smem_size
+        + dispatch_scratch_size
+        + (
+            (1 if single_mailbox else 2) * compute_m * PREFILL_BLOCK_N * 2
+            if split_epilogue
+            else 0
+        ),
         "fused": fused,
         "use_situ": activation == "situ",
         "use_situ_linear": use_situ_linear,
@@ -448,9 +591,17 @@ def get_fused_prefill_module(
     prefetch_next_tile: bool = False,
     preweight_routing: bool = False,
     fixed_num_tokens: int = 0,
+    split_gateup_mode: int = 0,
+    pipeline_stages: int = 0,
 ):
     return _fused_prefill_kernel_name(
-        config, compute_m, prefetch_next_tile, preweight_routing, fixed_num_tokens
+        config,
+        compute_m,
+        prefetch_next_tile,
+        preweight_routing,
+        fixed_num_tokens,
+        split_gateup_mode,
+        pipeline_stages,
     ), gen_prefill_stage1_spec(
         config,
         fused=True,
@@ -458,6 +609,8 @@ def get_fused_prefill_module(
         prefetch_next_tile=prefetch_next_tile,
         preweight_routing=preweight_routing,
         fixed_num_tokens=fixed_num_tokens,
+        split_gateup_mode=split_gateup_mode,
+        pipeline_stages=pipeline_stages,
     ).build_and_load()
 
 

@@ -9,7 +9,9 @@ import torch.distributed as dist
 from mate.jit.mega_moe_common import _align, _normalize_activation
 from mate.jit.runtime import ffi_to_torch
 from mate.jit.mega_moe import (
+    MEGA_MOE_DECODE_MAX_TOKENS_PER_RANK,
     MegaMoEKernelConfig,
+    get_fp8_fp8_joined_decode_module,
     get_fp8_fp8_mega_moe_stage1_module,
     get_fp8_fp8_mega_moe_stage2_module,
     get_mega_moe_runtime_utils_module,
@@ -796,6 +798,50 @@ def fp8_fp8_mega_moe(
     )
 
 
+def fp8_fp8_mega_moe_single_decode(
+    y: torch.Tensor,
+    l1_weights: Tuple[torch.Tensor, torch.Tensor],
+    l2_weights: Tuple[torch.Tensor, torch.Tensor],
+    sym_buffer: MegaMoESymmBuffer,
+) -> None:
+    """Run the M32 EP decode path with one kernel per rank.
+
+    Pack each transformed FP8 projection with K tiles before N tiles.
+    Down keeps one scale per 128 output columns. Fill the FP8 inputs,
+    scales and routes in the symmetric buffer before the call.
+    """
+    if sym_buffer.activation != "swiglu":
+        raise ValueError("single-kernel decode supports SwiGLU")
+    assert y.ndim == 2 and y.dtype == torch.bfloat16 and y.is_contiguous()
+    assert y.size(1) == sym_buffer.hidden and y.device == sym_buffer.buffer.device
+    num_tokens = y.size(0)
+    if (
+        not 0
+        < num_tokens
+        <= min(MEGA_MOE_DECODE_MAX_TOKENS_PER_RANK, sym_buffer.num_max_tokens_per_rank)
+    ):
+        raise ValueError("single-kernel decode supports up to 128 tokens per rank")
+    _check_transformed_mega_moe_weights(l1_weights, l2_weights, sym_buffer)
+    config = MegaMoEKernelConfig(
+        **_kernel_config_kwargs(sym_buffer, True, resolve_num_mps(y.device))
+    )
+    name, module = get_fp8_fp8_joined_decode_module(
+        config, packed_weight_order=2, overlap=False, l1_stages=3
+    )
+    module.get_function(name)(
+        sym_buffer.decode_l1_acts,
+        sym_buffer.decode_l1_acts_sf,
+        sym_buffer.decode_l2_acts,
+        sym_buffer.decode_l2_acts_sf,
+        *l1_weights,
+        *l2_weights,
+        y,
+        sym_buffer.handle.buffer_ptrs_tensor,
+        sym_buffer.group.rank(),
+        num_tokens,
+    )
+
+
 def fp8_fp8_mega_moe_single_kernel(
     y: torch.Tensor,
     l1_weights: Tuple[torch.Tensor, torch.Tensor],
@@ -807,6 +853,14 @@ def fp8_fp8_mega_moe_single_kernel(
     prefetch_next_tile: bool = False,
     preweight_routing: bool = False,
     specialize_num_tokens: bool = False,
+    split_gateup_epilogue: bool = False,
+    dispatch_options: Optional[int] = None,
+    pipeline_stages: int = 0,
+    split_down_epilogue: bool = False,
+    short_dispatch: bool = False,
+    mma_variant: str = "default",
+    compact_dispatch: bool = False,
+    compact_variant: str = "default",
 ) -> None:
     """Run routed FP8 SwiGLU MegaMoE in one MP31 launch.
 
@@ -823,6 +877,9 @@ def fp8_fp8_mega_moe_single_kernel(
     relative to the final weighted reduction.
     Pass specialize_num_tokens=True to compile for the current token count
     when running without a timeline. Reuse the same shapes to reuse JIT code.
+    With compact_dispatch enabled, compact_variant="owner7_setup_warps4"
+    uses seven pull CTAs per pool block and four setup warps per CTA.
+    This specialization requires an MP count divisible by seven.
     The caller supplies a distinct symmetric buffer for concurrent calls.
     """
     if sym_buffer.activation != "swiglu":
@@ -837,14 +894,137 @@ def fp8_fp8_mega_moe_single_kernel(
     )
     if timeline is None:
         timeline = torch.empty((0,), dtype=torch.int32, device=y.device)
-    assert timeline.shape in ((0,), (3,)) and timeline.dtype == torch.int32
-    assert timeline.device == y.device and timeline.is_contiguous()
+    assert (
+        timeline.dtype == torch.int32
+        and timeline.device == y.device
+        and timeline.is_contiguous()
+    )
     config = _prefill_kernel_config(sym_buffer, True)
+    valid_timeline_shapes: tuple[tuple[int, ...], ...] = ((0,), (3,))
+    if split_gateup_epilogue:
+        trace_words = config.num_mps * (8 if dispatch_options is not None else 64 * 5)
+        valid_timeline_shapes += ((trace_words * 2,),)
+        if dispatch_options is not None:
+            valid_timeline_shapes += ((config.num_mps * 16 * 2,),)
+    assert timeline.shape in valid_timeline_shapes
+    wide_variants = {
+        "m64_inline7": 21,
+        "m64_inline14": 22,
+        "m64_split7": 23,
+        "m64_split14": 24,
+        "m64_early_cleanup": 25,
+        "m64_vector_down": 26,
+        "m64_early_cleanup_vector_down": 27,
+        "m64_octet_scales": 28,
+        "m64_octet_scales_combine6": 29,
+        "m64_dispatch_tme": 30,
+        "m64_async_descriptor": 31,
+        "m64_burst_scales": 32,
+        "m64_burst_scales_async": 33,
+        "m64_tme_burst": 34,
+        "m64_tme_burst_mask": 35,
+        "m64_tme_mask": 36,
+        "m64_tme_one_mailbox": 37,
+        "m64_tme_ctas7": 38,
+        "m64_tme_ctas8": 39,
+        "m64_tme_one_mailbox_ctas8": 40,
+        "m64_tme_store": 41,
+        "m64_tme_down_release": 42,
+        "m64_tme_one_mailbox_store": 43,
+        "m64_tme_one_mailbox_down_release": 44,
+        "m64_tme_const_prefix": 45,
+        "m64_tme_one_mailbox_const_prefix": 46,
+        "m64_tme_packed_weights": 47,
+        "m64_tme_packed_weights_cached_a": 48,
+        "m64_tme_packed_weights_no_prefetch": 49,
+        "m64_tme_packed_weights_three_stages": 50,
+        "m64_tme_cached_a": 51,
+        "m64_tme_stream_weights": 52,
+        "m64_tme_packed_stream_weights": 53,
+        "m64_tme_packed_gate_first": 54,
+    }
+    if compact_variant in wide_variants:
+        if compute_m != 64 or not compact_dispatch or timeline.numel() > 3:
+            raise ValueError("M64 variants require compute_m=64 and compact dispatch")
+        if any(
+            (
+                split_gateup_epilogue,
+                split_down_epilogue,
+                short_dispatch,
+                dispatch_options is not None,
+                mma_variant != "default",
+            )
+        ):
+            raise ValueError(
+                "the M64 variant determines its dispatch and epilogue settings"
+            )
+        split_gateup_mode = wide_variants[compact_variant]
+        dispatch_options = 2
+    else:
+        split_gateup_mode = (
+            (2 if timeline.numel() > 3 else 1) if split_gateup_epilogue else 0
+        )
+        if short_dispatch and not split_down_epilogue:
+            raise ValueError("short dispatch requires the split Down epilogue")
+        if dispatch_options is not None:
+            if not split_gateup_epilogue or not 0 <= dispatch_options <= 3:
+                raise ValueError(
+                    "dispatch ablation requires split GateUp and options in [0, 3]"
+                )
+            if timeline.numel() == config.num_mps * 16 * 2:
+                split_gateup_mode = (
+                    9 if short_dispatch else (7 if split_down_epilogue else 6)
+                )
+            elif split_down_epilogue:
+                if timeline.numel() > 3:
+                    raise ValueError("split Down requires the phase trace format")
+                split_gateup_mode = 8 if short_dispatch else 5
+            else:
+                split_gateup_mode = 4 if timeline.numel() > 3 else 3
+        elif split_down_epilogue:
+            raise ValueError("split Down requires the split GateUp dispatch pipeline")
+        if mma_variant != "default":
+            if not short_dispatch or mma_variant not in ("gateup_first", "cache_down"):
+                raise ValueError("invalid short-dispatch MMA variant")
+            split_gateup_mode = {"gateup_first": 10, "cache_down": 11}[mma_variant]
+            if timeline.numel() == config.num_mps * 16 * 2:
+                split_gateup_mode += 2
+        if compact_dispatch:
+            if not short_dispatch or mma_variant != "default":
+                raise ValueError(
+                    "compact dispatch requires the default short-dispatch MMA schedule"
+                )
+            split_gateup_mode = (
+                15 if timeline.numel() == config.num_mps * 16 * 2 else 14
+            )
+        if compact_variant != "default":
+            variants = {
+                "owner7": 16,
+                "owner14": 17,
+                "register_swiglu": 18,
+                "setup_warps4": 19,
+                "owner7_setup_warps4": 20,
+            }
+            if (
+                not compact_dispatch
+                or compact_variant not in variants
+                or timeline.numel() > 3
+            ):
+                raise ValueError(
+                    "the compact variant requires compact dispatch and a launch-count timeline"
+                )
+            split_gateup_mode = variants[compact_variant]
     fixed_num_tokens = (
         num_tokens if specialize_num_tokens and timeline.numel() == 0 else 0
     )
     name, module = get_fused_prefill_module(
-        config, compute_m, prefetch_next_tile, preweight_routing, fixed_num_tokens
+        config,
+        compute_m,
+        prefetch_next_tile,
+        preweight_routing,
+        fixed_num_tokens,
+        split_gateup_mode,
+        pipeline_stages,
     )
     module.get_function(name)(
         sym_buffer.prefill_l1_acts,
@@ -863,6 +1043,7 @@ def fp8_fp8_mega_moe_single_kernel(
         l2_weights[1],
         y,
         timeline,
+        *((dispatch_options,) if dispatch_options is not None else ()),
     )
     sym_buffer.y = y
 
@@ -877,6 +1058,7 @@ __all__ = [
     "PrefillSymmBuffer",
     "SymmBuffer",
     "fp8_fp8_mega_moe",
+    "fp8_fp8_mega_moe_single_decode",
     "fp8_fp8_mega_moe_single_kernel",
     "get_symm_buffer_for_mega_moe",
     "get_token_alignment_for_mega_moe",

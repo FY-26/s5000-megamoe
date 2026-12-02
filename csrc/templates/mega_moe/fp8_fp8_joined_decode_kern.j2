@@ -1,0 +1,192 @@
+#include <cstdint>
+
+#include <musa_runtime.h>
+#include <mutlass/mutlass.h>
+#include <tvm/ffi/extra/musa/device_guard.h>
+
+#include "mate/mega_moe/decode/mp31_joined_gateup.hpp"
+#include "mate/mega_moe/decode/mp31_joined_down.hpp"
+#include "op_utils.hpp"
+
+using namespace tvm;
+
+__global__ __launch_bounds__({{ num_threads }}, 1)
+void mp31_joined_decode_impl(
+    const uint32_t num_tokens, const ::mega_moe::layout::SymBuffer<{{ num_ranks }}> sym_buffer,
+    const float* l1_weights_sf, const float* l1_acts_sf, mutlass::float_e4m3_t* l2_acts,
+    float* l2_acts_sf, const float* l2_weights_sf, mutlass::bfloat16_t* y,
+    uint64_t l1_ws_e, uint64_t l1_ws_n, uint64_t l1_ws_k, uint64_t l1_s_m, uint64_t l1_s_k,
+    uint64_t l2_s_m, uint64_t l2_s_k, uint64_t l2_ws_e, uint64_t l2_ws_n, uint64_t l2_ws_k,
+    const MUtensorDescriptor l1_a, const MUtensorDescriptor l1_w,
+    const MUtensorDescriptor l2_a, const MUtensorDescriptor l2_w) {
+  extern __shared__ __align__(4096) uint8_t smem[];
+  constexpr bool kOverlap = {{ "true" if overlap else "false" }};
+  constexpr uint32_t kWeightOrder = {{ packed_weight_order }};
+  ::mega_moe::mp31_joined_gateup<
+      {{ num_max_tokens_per_rank }}, {{ hidden }}, {{ intermediate_hidden }},
+      {{ num_experts }}, {{ num_topk }}, {{ num_experts_per_wave }},
+      {{ block_m }}, {{ block_n }}, {{ block_k }},
+      {{ num_max_pool_tokens }}, {{ num_padded_sf_pool_tokens }},
+      {{ num_stages }}, {{ num_dispatch_threads }}, {{ num_compute_threads }},
+      {{ num_mps }}, {{ num_ranks }}, {{ intermediate_hidden * 2 }}, {{ hidden }},
+      {{ num_dispatch_threads // 32 }}, {{ num_threads }}, {{ 32 // num_topk }},
+      {{ num_experts_per_rank }}, false, false, kWeightOrder, kOverlap>(
+      num_tokens, sym_buffer, l1_weights_sf, l1_acts_sf, l2_acts, l2_acts_sf,
+      l1_ws_e, l1_ws_n, l1_ws_k, l1_s_m, l1_s_k, l2_s_m, l2_s_k,
+      l1_a, l1_w, 1.0f, -1.0f, smem);
+  if constexpr (kOverlap) {
+    __syncthreads_lm();
+  } else {
+    const auto layout = ::mega_moe::unified::BufferLayout(
+        sym_buffer.get_base_ptr(), {{ num_ranks }}, {{ num_experts }}, {{ num_max_tokens_per_rank }},
+        {{ num_topk }}, {{ hidden }}, {{ intermediate_hidden }});
+    __threadfence();
+    ::mega_moe::grid_sync<{{ num_mps }}, 3>(
+        layout.get_decode_workspace(), blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); });
+  }
+  ::mega_moe::mp31_joined_down<
+      {{ num_max_tokens_per_rank }}, {{ hidden }}, {{ intermediate_hidden }}, {{ num_experts }},
+      {{ num_topk }}, {{ num_experts_per_wave }}, {{ block_m }}, {{ block_n }}, {{ block_k }},
+      {{ num_max_pool_tokens }}, {{ num_padded_sf_pool_tokens }}, {{ num_mps }}, {{ num_ranks }},
+      {{ num_threads }}, {{ num_experts_per_rank }}, kWeightOrder, kOverlap>(
+      sym_buffer, y, num_tokens, l2_acts_sf, l2_weights_sf,
+      l2_s_m, l2_s_k, l2_ws_e, l2_ws_n, l2_ws_k, l2_a, l2_w, smem);
+}
+
+void {{ func_name }}(
+    ffi::TensorView l1_acts, ffi::TensorView l1_acts_sf,
+    ffi::TensorView l2_acts, ffi::TensorView l2_acts_sf,
+    ffi::TensorView l1_weights, ffi::TensorView l1_weights_sf,
+    ffi::TensorView l2_weights, ffi::TensorView l2_weights_sf, ffi::TensorView y,
+    ffi::TensorView sym_buffer_ptrs, int rank_idx, int num_tokens) {
+  CHECK_INPUT_AND_TYPE(l1_acts, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(l1_acts_sf, dl_float32);
+  CHECK_INPUT_AND_TYPE(l2_acts, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(l2_acts_sf, dl_float32);
+  CHECK_INPUT_AND_TYPE(l1_weights, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(l1_weights_sf, dl_float32);
+  CHECK_DEVICE(l1_acts_sf, l1_acts);
+  CHECK_DEVICE(l2_acts, l1_acts);
+  CHECK_DEVICE(l2_acts_sf, l1_acts);
+  CHECK_DEVICE(l1_weights, l1_acts);
+  CHECK_DEVICE(l1_weights_sf, l1_acts);
+  CHECK_DIM(2, l1_acts);
+  CHECK_DIM(2, l1_acts_sf);
+  CHECK_DIM(2, l2_acts);
+  CHECK_DIM(2, l2_acts_sf);
+  CHECK_DIM(3, l1_weights);
+  CHECK_DIM(3, l1_weights_sf);
+
+  TVM_FFI_ICHECK_EQ(l1_acts.size(0), {{ num_max_pool_tokens }});
+  TVM_FFI_ICHECK_EQ(l1_acts.size(1), {{ hidden }});
+  TVM_FFI_ICHECK_EQ(l1_acts_sf.size(0), {{ num_padded_sf_pool_tokens }});
+  TVM_FFI_ICHECK_EQ(l1_acts_sf.size(1), {{ hidden // 128 }});
+  TVM_FFI_ICHECK_EQ(l2_acts.size(0), {{ num_max_pool_tokens }});
+  TVM_FFI_ICHECK_EQ(l2_acts.size(1), {{ intermediate_hidden }});
+  TVM_FFI_ICHECK_EQ(l2_acts_sf.size(0), {{ num_padded_sf_pool_tokens }});
+  TVM_FFI_ICHECK_EQ(l2_acts_sf.size(1), {{ intermediate_hidden // 128 }});
+  TVM_FFI_ICHECK_EQ(l1_weights.size(0), {{ num_experts_per_rank }});
+  TVM_FFI_ICHECK_EQ(l1_weights.size(1), {{ intermediate_hidden * 2 }});
+  TVM_FFI_ICHECK_EQ(l1_weights.size(2), {{ hidden }});
+  TVM_FFI_ICHECK_EQ(l1_weights_sf.size(0), {{ num_experts_per_rank }});
+  TVM_FFI_ICHECK_EQ(l1_weights_sf.size(1), {{ (intermediate_hidden * 2) // 64 }});
+  TVM_FFI_ICHECK_EQ(l1_weights_sf.size(2), {{ hidden // 128 }});
+  TVM_FFI_ICHECK_GE(num_tokens, 0);
+  TVM_FFI_ICHECK_LE(num_tokens, {{ decode_max_tokens_per_rank }});
+
+  CHECK_INPUT_AND_TYPE(l2_weights, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(l2_weights_sf, dl_float32);
+  CHECK_INPUT_AND_TYPE(y, dl_bfloat16);
+  CHECK_DEVICE(l2_acts_sf, l2_acts);
+  CHECK_DEVICE(l2_weights, l2_acts);
+  CHECK_DEVICE(l2_weights_sf, l2_acts);
+  CHECK_DEVICE(y, l2_acts);
+  CHECK_DIM(3, l2_weights);
+  CHECK_DIM(3, l2_weights_sf);
+  CHECK_DIM(2, y);
+
+  TVM_FFI_ICHECK_EQ(l2_weights.size(0), {{ num_experts_per_rank }});
+  TVM_FFI_ICHECK_EQ(l2_weights.size(1), {{ hidden }});
+  TVM_FFI_ICHECK_EQ(l2_weights.size(2), {{ intermediate_hidden }});
+  TVM_FFI_ICHECK_EQ(l2_weights_sf.size(0), {{ num_experts_per_rank }});
+  TVM_FFI_ICHECK_EQ(l2_weights_sf.size(1), {{ hidden // 128 }});
+  TVM_FFI_ICHECK_EQ(l2_weights_sf.size(2), {{ intermediate_hidden // 128 }});
+  TVM_FFI_ICHECK_GE(y.size(0), num_tokens);
+  TVM_FFI_ICHECK_EQ(y.size(1), {{ hidden }});
+
+
+  ffi::MUSADeviceGuard device_guard(l1_acts.device().device_id);
+  auto sym_buffer = mate::mega_moe::make_sym_buffer<{{ num_ranks }}>(sym_buffer_ptrs, rank_idx);
+  constexpr auto fp8_dtype = MU_TENSOR_DESCRIPTOR_DATA_TYPE_UINT8;
+  const auto tensor_map_l1_acts = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ hidden }}),
+          static_cast<muuint64_t>(l1_acts.size(0)),
+          1),
+      mute::make_tuple(
+          static_cast<muuint64_t>(l1_acts.stride(0)),
+          static_cast<muuint64_t>(l1_acts.size(0) * l1_acts.stride(0))),
+      l1_acts.data_ptr(),
+      fp8_dtype).desc;
+  const auto tensor_map_l1_weights =
+{% if packed_weight_order %}
+  TmeDesc(mute::make_tuple(muuint64_t(128), muuint64_t(256),
+      muuint64_t({{ num_experts_per_rank }} * ({{ intermediate_hidden * 2 }} / 256) * ({{ hidden }} / 128))),
+      mute::make_tuple(muuint64_t(128), muuint64_t(128 * 256)),
+      l1_weights.data_ptr(), fp8_dtype).desc;
+{% else %}
+  TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ hidden }}),
+          static_cast<muuint64_t>(l1_weights.size(1)),
+          static_cast<muuint64_t>({{ num_experts_per_rank }})),
+      mute::make_tuple(
+          static_cast<muuint64_t>(l1_weights.stride(1)),
+          static_cast<muuint64_t>(l1_weights.stride(0))),
+      l1_weights.data_ptr(),
+      fp8_dtype).desc;
+{% endif %}
+
+  const auto tensor_map_l2_acts = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ intermediate_hidden }}),
+          static_cast<muuint64_t>(l2_acts.size(0)),
+          1),
+      mute::make_tuple(
+          static_cast<muuint64_t>(l2_acts.stride(0)),
+          static_cast<muuint64_t>(l2_acts.numel())),
+      l2_acts.data_ptr(),
+      fp8_dtype).desc;
+  const auto tensor_map_l2_weights =
+{% if packed_weight_order %}
+  TmeDesc(mute::make_tuple(muuint64_t(128), muuint64_t(256),
+      muuint64_t({{ num_experts_per_rank }} * ({{ hidden }} / 256) * ({{ intermediate_hidden }} / 128))),
+      mute::make_tuple(muuint64_t(128), muuint64_t(128 * 256)),
+      l2_weights.data_ptr(), fp8_dtype).desc;
+{% else %}
+  TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>({{ intermediate_hidden }}),
+          static_cast<muuint64_t>({{ hidden }}),
+          static_cast<muuint64_t>({{ num_experts_per_rank }})),
+      mute::make_tuple(
+          static_cast<muuint64_t>(l2_weights.stride(1)),
+          static_cast<muuint64_t>(l2_weights.stride(0))),
+      l2_weights.data_ptr(),
+      fp8_dtype).desc;
+{% endif %}
+
+  MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
+      mp31_joined_decode_impl, musaFuncAttributeMaxDynamicSharedMemorySize, {{ smem_size }}));
+  musaStream_t stream = get_stream(l1_acts.device());
+  mp31_joined_decode_impl<<<{{ num_mps }}, {{ num_threads }}, {{ smem_size }}, stream>>>(
+      static_cast<uint32_t>(num_tokens), sym_buffer,
+      static_cast<const float*>(l1_weights_sf.data_ptr()), static_cast<const float*>(l1_acts_sf.data_ptr()),
+      static_cast<mutlass::float_e4m3_t*>(l2_acts.data_ptr()), static_cast<float*>(l2_acts_sf.data_ptr()),
+      static_cast<const float*>(l2_weights_sf.data_ptr()), static_cast<mutlass::bfloat16_t*>(y.data_ptr()),
+      l1_weights_sf.stride(0), l1_weights_sf.stride(1), l1_weights_sf.stride(2),
+      l1_acts_sf.stride(0), l1_acts_sf.stride(1), l2_acts_sf.stride(0), l2_acts_sf.stride(1),
+      l2_weights_sf.stride(0), l2_weights_sf.stride(1), l2_weights_sf.stride(2),
+      tensor_map_l1_acts, tensor_map_l1_weights, tensor_map_l2_acts, tensor_map_l2_weights);
+  MATE_CHECK_MUSA_KERNEL_LAUNCH();
+}

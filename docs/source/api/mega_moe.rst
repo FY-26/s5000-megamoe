@@ -134,7 +134,18 @@ API
    run serial split-prefill Stage 1, Stage 2, and Stage 3.
 
 
-.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe_single_kernel(y, l1_weights, l2_weights, sym_buffer, *, timeline=None, compute_m=256, prefetch_next_tile=False, preweight_routing=False, specialize_num_tokens=False)
+.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe_single_decode(y, l1_weights, l2_weights, sym_buffer)
+
+   Run the single-kernel M32 SwiGLU decode path for 1–128 tokens per rank.
+   After ``transform_weights_for_mega_moe``, repack each FP8 weight tensor
+   from ``[E, N, K]`` to contiguous ``[E, K/128, N/256, 256, 128]``, then
+   view it with its original shape. Keep the transformed scale layouts.
+   Prepare FP8 activations, their scales and the top-k routes in the symmetric
+   buffer. The kernel writes the BF16 top-k weighted sum to ``y``.
+   Use a separate symmetric buffer for concurrent calls.
+
+
+.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe_single_kernel(y, l1_weights, l2_weights, sym_buffer, *, timeline=None, compute_m=256, prefetch_next_tile=False, preweight_routing=False, specialize_num_tokens=False, split_gateup_epilogue=False, dispatch_options=None, pipeline_stages=0, split_down_epilogue=False, short_dispatch=False, mma_variant="default", compact_dispatch=False, compact_variant="default")
 
    Run routed FP8 SwiGLU Mega MoE with one MP31 kernel per rank.
    Prepare the FP8 activations, their scales, and the top-k routes in the
@@ -153,3 +164,13 @@ API
    first K-block TME loads with the current epilogue. Both GEMMs need at least
    three K blocks. Pass ``specialize_num_tokens=True`` to compile for the
    current token count when running without timeline instrumentation.
+
+   For the packed M64 path, prepare Down scales with the 64-column layout
+   above and repack both transformed FP8 weights into contiguous
+   ``[E, N/256, K/128, 256, 128]``. View the packed storage as ``[E, N, K]``.
+   Use ``compute_m=64``, ``compact_dispatch=True``, and
+   ``preweight_routing=True``. The measured configuration at 196 tokens
+   uses ``compact_variant="m64_tme_packed_weights_three_stages"`` and
+   ``pipeline_stages=3``. At 256 tokens it uses
+   ``compact_variant="m64_tme_packed_stream_weights"`` and
+   ``pipeline_stages=2``.

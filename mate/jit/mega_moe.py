@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, cast
 
 from . import env as jit_env
 from .core import JitSpec, gen_jit_spec
@@ -329,7 +329,37 @@ def gen_mega_moe_specs(
     return specs
 
 
+@functools.cache
+def get_fp8_fp8_joined_decode_module(
+    config: Mapping[str, Any] | MegaMoEKernelConfig,
+    packed_weight_order: int,
+    overlap: bool,
+    l1_stages: int,
+):
+    kernel = _normalize_config(config)
+    if packed_weight_order not in (0, 1, 2) or l1_stages not in (3, 4):
+        raise ValueError("unsupported packed weight order or pipeline depth")
+    name = _dispatch_name(
+        f"mp{kernel.cc}_joined_decode_w{packed_weight_order}_overlap{int(overlap)}_l1ab{l1_stages}",
+        kernel,
+    )
+    render: dict[str, Any] = _stage1_render_config(kernel)
+    stage_bytes = (render["block_m"] + render["block_n"]) * render["block_k"]
+    gate_bytes = render["smem_size"] + (l1_stages - render["num_stages"]) * stage_bytes
+    down_bytes = cast(int, _stage2_render_config(kernel)["smem_size"])
+    render.update(
+        smem_size=max(gate_bytes, down_bytes),
+        num_stages=l1_stages,
+        packed_weight_order=packed_weight_order,
+        overlap=overlap,
+    )
+    return name, _build_spec(
+        name, "fp8_fp8_joined_decode_kern.j2", render
+    ).build_and_load()
+
+
 __all__ = [
+    "get_fp8_fp8_joined_decode_module",
     "MegaMoEKernelConfig",
     "gen_fp8_fp8_mega_moe_stage1_spec",
     "gen_fp8_fp8_mega_moe_stage2_spec",

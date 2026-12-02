@@ -33,7 +33,7 @@ void {{ func_name }}(
   , ffi::TensorView l2_weights,
   ffi::TensorView l2_weights_sf,
   ffi::TensorView y,
-  ffi::TensorView timeline
+  ffi::TensorView timeline{% if split_gateup_mode >= 3 %}, uint32_t dispatch_options{% endif %}
 {% endif %}
 ) {
   CHECK_INPUT_AND_TYPE(l1_acts, dl_float8_e4m3fn);
@@ -87,7 +87,17 @@ void {{ func_name }}(
           static_cast<muuint64_t>(l1_acts.size(0) * l1_acts.stride(0))),
       l1_acts.data_ptr(),
       fp8_dtype).desc;
-  const auto tensor_map_l1_weights = TmeDesc(
+  const auto tensor_map_l1_weights =
+{% if packed_weights %}
+  TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>(128),
+          static_cast<muuint64_t>(256),
+          static_cast<muuint64_t>({{ num_experts_per_rank }} * ({{ intermediate_hidden * 2 }} / 256) *
+                                  ({{ hidden }} / 128))),
+      mute::make_tuple(static_cast<muuint64_t>(128), static_cast<muuint64_t>(256 * 128)),
+{% else %}
+  TmeDesc(
       mute::make_tuple(
           static_cast<muuint64_t>({{ hidden }}),
           static_cast<muuint64_t>(l1_weights.size(1)),
@@ -95,6 +105,7 @@ void {{ func_name }}(
       mute::make_tuple(
           static_cast<muuint64_t>(l1_weights.stride(1)),
           static_cast<muuint64_t>(l1_weights.stride(0))),
+{% endif %}
       l1_weights.data_ptr(),
       fp8_dtype).desc;
 
@@ -114,7 +125,15 @@ void {{ func_name }}(
 {% if fixed_num_tokens %}
   TVM_FFI_ICHECK_EQ(timeline.size(0), 0);
 {% else %}
+{% if split_gateup_mode in [6, 7, 9, 12, 13, 15] %}
+  TVM_FFI_ICHECK_EQ(timeline.size(0), {{ num_mps }} * 16 * 2);
+{% elif split_gateup_mode == 4 %}
+  TVM_FFI_ICHECK_EQ(timeline.size(0), {{ num_mps }} * 8 * 2);
+{% elif split_gateup_mode == 2 %}
+  TVM_FFI_ICHECK_EQ(timeline.size(0), {{ num_mps }} * 64 * 5 * 2);
+{% else %}
   TVM_FFI_ICHECK(timeline.size(0) == 0 || timeline.size(0) == 3);
+{% endif %}
 {% endif %}
   down_acts_desc = TmeDesc(
       mute::make_tuple(
@@ -123,17 +142,30 @@ void {{ func_name }}(
       mute::make_tuple(static_cast<muuint64_t>(l2_acts.stride(0)),
                        static_cast<muuint64_t>(l2_acts.size(0) * l2_acts.stride(0))),
       l2_acts.data_ptr(), fp8_dtype).desc;
-  down_weights_desc = TmeDesc(
+  down_weights_desc =
+{% if packed_weights %}
+  TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>(128),
+          static_cast<muuint64_t>(256),
+          static_cast<muuint64_t>({{ num_experts_per_rank }} * ({{ hidden }} / 256) *
+                                  ({{ intermediate_hidden }} / 128))),
+      mute::make_tuple(static_cast<muuint64_t>(128), static_cast<muuint64_t>(256 * 128)),
+{% else %}
+  TmeDesc(
       mute::make_tuple(
           static_cast<muuint64_t>({{ intermediate_hidden }}),
           static_cast<muuint64_t>(l2_weights.size(1)),
           static_cast<muuint64_t>(l2_weights.size(0))),
       mute::make_tuple(static_cast<muuint64_t>(l2_weights.stride(1)),
                        static_cast<muuint64_t>(l2_weights.stride(0))),
+{% endif %}
       l2_weights.data_ptr(), fp8_dtype).desc;
   fused_args = {static_cast<const float*>(l2_weights_sf.data_ptr()),
                 static_cast<mutlass::bfloat16_t*>(y.data_ptr()),
-                timeline.size(0) == 0 ? nullptr : static_cast<uint32_t*>(timeline.data_ptr())};
+                timeline.size(0) == 3 ? static_cast<uint32_t*>(timeline.data_ptr()) : nullptr,
+                timeline.size(0) > 3 ? static_cast<uint64_t*>(timeline.data_ptr()) : nullptr,
+                {% if split_gateup_mode >= 3 %}dispatch_options{% else %}0{% endif %}};
 {% endif %}
 
   auto kernel = ::mega_moe::prefill::mp31_prefill_stage1_impl<
@@ -145,7 +177,8 @@ void {{ func_name }}(
       {{ "true" if dispatch_only else "false" }}, {{ "true" if compute_only else "false" }},
       {{ num_owner_ctas }}, {{ "true" if fused else "false" }}, {{ compute_m }},
       {{ "true" if prefetch_next_tile else "false" }}, {{ "true" if preweight_routing else "false" }},
-      {{ fixed_num_tokens }}>;
+      {{ fixed_num_tokens }}, {{ split_gateup_mode }}, {{ pipe_depth }},
+      {{ "true" if trim_dispatch_scratch else "false" }}>;
   MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
       kernel, musaFuncAttributeMaxDynamicSharedMemorySize, {{ smem_size }}));
   musaStream_t stream = get_stream(l1_acts.device());
